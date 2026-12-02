@@ -72,7 +72,7 @@ dependencies {
     implementation("dev.langchain4j:langchain4j:1.24.1")
     implementation("dev.langchain4j:langchain4j-open-ai:1.22.0")
     implementation("dev.langchain4j:langchain4j-open-ai-official:1.23.0-beta33")
-    implementation("dev.langchain4j:langchain4j-ollama:1.22.0")
+    implementation("dev.langchain4j:langchain4j-ollama:1.24.1")
     implementation("dev.langchain4j:langchain4j-community-neo4j:1.23.0-beta33")
 
     // Koin for Ktor
