@@ -19,6 +19,10 @@ Port the Python GraphRAG system (`../backend.py`, `../main.py`, `../models/*`) t
 - No `.pt` export path should remain in Kotlin runtime behavior.
 - Legacy `.pt` handling is treated as migration debt and has been fully removed.
 
+- Graph and chunk files retain the Python JSON relationship and text formats. A configured CLI `graph_output` can also use legacy GraphML.
+- Reconstruction keeps the previous graph and chunks until the replacement files are ready. The JVM restores the prior chunks if publishing the replacement graph fails.
+- Embedding caches validate the model, input identity, and NPZ checksum on restore. A usable JSON copy can repair a missing or inconsistent NPZ. Python FAISS and PyTorch artifacts are rebuilt from the portable graph and chunk files.
+
 ### Priority directive
 CLI migration parity is prioritized on the critical path.
 
@@ -43,9 +47,9 @@ CLI migration parity is prioritized on the critical path.
 ### C. Retriever
 - Python source: `../models/retriever/enhanced_kt_retriever.py`, `../models/retriever/faiss_filter.py`
 - Kotlin source: [KTRetriever.kt](file:///home/ugai/youtu-graphrag/kotlin/src/main/kotlin/com/youtu/graphrag/shared/retriever/KTRetriever.kt)
-- Status: **Completed (Behavioral Parity)**
-- Details: Implemented multi-strategy retrieval fan-out/fan-in with deterministic weighted fusion, bounded parallel execution, timeout/failure isolation, community/path-aware retrieval controls, and JSON+NPZ cache handling. Output shape remains stable (`triples`, `chunk_ids`, `chunk_contents`, `chunk_retrieval_results`).
-- Verification: [RetrievalFixtureParityTest.kt](file:///home/ugai/youtu-graphrag/kotlin/src/test/kotlin/com/youtu/graphrag/shared/retriever/RetrievalFixtureParityTest.kt), [KTRetrieverTest.kt](file:///home/ugai/youtu-graphrag/kotlin/src/test/kotlin/com/youtu/graphrag/shared/retriever/KTRetrieverTest.kt), and [RetrieverNlpFixtureParityTest.kt](file:///home/ugai/youtu-graphrag/kotlin/src/test/kotlin/com/youtu/graphrag/shared/retriever/RetrieverNlpFixtureParityTest.kt) pass.
+- The default search follows the Python node/relation and triple paths with local all-MiniLM-L6-v2 embeddings. Schema types restrict node seeds while the independent triple path remains available when `recall_paths` is greater than one.
+- The JVM implementation uses exact inner-product ranking and JSON/NPZ caches keyed by embedding model and input text. Kotlin's weighted fusion remains available through `retrieval.strategy.algorithm=hybrid`.
+- Verification covers fixed-vector ranking and output formatting alongside the existing hybrid and NLP fixtures.
 
 ### D. Decomposer + IRCoT
 - Python source: `../models/retriever/agentic_decomposer.py`, `../main.py`, `../backend.py`
@@ -57,11 +61,9 @@ CLI migration parity is prioritized on the critical path.
 ### E. TreeComm
 - Python source: `../utils/tree_comm.py`
 - Kotlin source: [FastTreeComm.kt](file:///home/ugai/youtu-graphrag/kotlin/src/main/kotlin/com/youtu/graphrag/shared/treecomm/FastTreeComm.kt)
-- Status: **Completed (Dual Mode: Fast + Hierarchical Parity Mode)**
-- Current behavior:
-  1. `enable_fast_mode=true` (default): deterministic connected-component community detection for low-latency builds.
-  2. `enable_fast_mode=false`: iterative hierarchical merge mode using `construction.tree_comm` controls (`embedding_model`, `struct_weight`, `merge_threshold`, `max_iterations`, `max_total_communities`).
-- Summary behavior: Optional `enable_summary=true` adds community summary generation; if LLM output is unavailable/empty, deterministic fallback summaries are written to preserve stable graph artifacts.
+- Both implementations cluster level-2 entities using the same deterministic center initialization and Lloyd iterations on outgoing triple embeddings. The default all-MiniLM-L6-v2 model runs in-process with ONNX. Larger clusters are split again and merged using representative-node cosine similarity and directed-neighborhood Jaccard similarity.
+- The default refinement runs one round, matching the Python constructor. `enable_fast_mode` is accepted for configuration compatibility. The community budget reserves a slot for each coarse cluster so every entity remains assigned.
+- Summary behavior: The default batches up to five communities per LLM request for names and summaries. Each missing result uses a generated community name and member-count description. `enable_summary=false` skips these LLM requests.
 - Output parity shape: Emits expected relation families (`member_of`, `represented_by`, `keyword_of`, `kw_filter_by`) and community metadata (`community_id`, `name`, `summary` when enabled, `node_count`, `edge_count`, `members`, `keywords`).
 - Verification: [FastTreeCommTest.kt](file:///home/ugai/youtu-graphrag/kotlin/src/test/kotlin/com/youtu/graphrag/shared/treecomm/FastTreeCommTest.kt), [TreeCommFixtureParityTest.kt](file:///home/ugai/youtu-graphrag/kotlin/src/test/kotlin/com/youtu/graphrag/shared/treecomm/TreeCommFixtureParityTest.kt), and TreeComm integration assertions in [KTBuilderTest.kt](file:///home/ugai/youtu-graphrag/kotlin/src/test/kotlin/com/youtu/graphrag/shared/constructor/KTBuilderTest.kt) pass.
 

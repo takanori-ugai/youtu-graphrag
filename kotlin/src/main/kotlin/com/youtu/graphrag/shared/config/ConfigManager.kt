@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.DeserializationFeature
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.databind.PropertyNamingStrategies
 import com.fasterxml.jackson.module.kotlin.registerKotlinModule
+import com.youtu.graphrag.shared.io.writeAtomically
 import io.github.oshai.kotlinlogging.KotlinLogging
 import java.nio.file.Files
 import java.nio.file.Path
@@ -126,10 +127,8 @@ class ConfigManager(
         require(path.toString().endsWith(".json")) {
             "Only JSON configuration files are supported: $path"
         }
-        Files.createDirectories(path.parent ?: Path.of("."))
-
-        Files.newOutputStream(path).use { stream ->
-            jsonMapper.writerWithDefaultPrettyPrinter().writeValue(stream, rawConfig)
+        writeAtomically(path) { staged ->
+            jsonMapper.writerWithDefaultPrettyPrinter().writeValue(staged.toFile(), rawConfig)
         }
     }
 
@@ -186,6 +185,9 @@ class ConfigManager(
             retrieval.strategy.enabled.map { strategy ->
                 strategy.lowercase(Locale.ROOT)
             }
+        require(retrieval.strategy.algorithm in setOf("python", "hybrid")) {
+            "retrieval.strategy.algorithm must be python or hybrid"
+        }
         require(enabledStrategies.isNotEmpty()) {
             "retrieval.strategy.enabled must not be empty"
         }

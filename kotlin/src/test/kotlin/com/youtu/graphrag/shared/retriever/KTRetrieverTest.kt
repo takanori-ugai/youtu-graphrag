@@ -1,12 +1,15 @@
 package com.youtu.graphrag.shared.retriever
 
 import com.fasterxml.jackson.databind.ObjectMapper
+import com.fasterxml.jackson.databind.node.ObjectNode
 import com.fasterxml.jackson.module.kotlin.registerKotlinModule
 import com.youtu.graphrag.shared.config.ConfigManager
 import com.youtu.graphrag.shared.graph.GraphNode
 import com.youtu.graphrag.shared.graph.GraphRelationship
 import java.nio.file.Files
 import java.nio.file.Path
+import java.security.MessageDigest
+import java.util.HexFormat
 import kotlin.io.path.createDirectories
 import kotlin.io.path.exists
 import kotlin.io.path.readText
@@ -31,9 +34,9 @@ class KTRetrieverTest {
     }
 
     @Test
-    fun `generatePrompt uses chinese novel prompt for anony_chs dataset`() {
+    fun `generatePrompt uses chinese novel prompt for novel dataset`() {
         val config = ConfigManager("config/base_config.json")
-        val retriever = createRetriever(datasetName = "anony_chs", config = config)
+        val retriever = createRetriever(datasetName = "novel", config = config)
 
         val prompt = retriever.generatePrompt(question = "PERSON#1是谁？", context = "小说知识")
 
@@ -42,9 +45,9 @@ class KTRetrieverTest {
     }
 
     @Test
-    fun `generatePrompt uses english novel prompt for anony_eng dataset`() {
+    fun `generatePrompt uses english novel prompt for novel_eng dataset`() {
         val config = ConfigManager("config/base_config.json")
-        val retriever = createRetriever(datasetName = "anony_eng", config = config)
+        val retriever = createRetriever(datasetName = "novel_eng", config = config)
 
         val prompt = retriever.generatePrompt(question = "Who is PERSON#1?", context = "novel context")
 
@@ -68,12 +71,62 @@ class KTRetrieverTest {
             ),
         )
 
-        val retriever = createRetriever(datasetName = "anony_chs", config = config)
+        val retriever = createRetriever(datasetName = "novel", config = config)
         val prompt = retriever.generatePrompt(question = "PERSON#1是谁？", context = "小说知识上下文")
 
         assertTrue(prompt.startsWith("NOVEL_CHS::"))
         assertTrue(prompt.contains("PERSON#1是谁？"))
         assertTrue(prompt.contains("小说知识上下文"))
+    }
+
+    @Test
+    fun `retrieval prompt inserts evidence and questions without interpreting their braces`() {
+        val config = ConfigManager("config/base_config.json")
+        config.overrideConfig(
+            mapOf(
+                "prompts" to mapOf(
+                    "retrieval" to mapOf("general" to "{{example}} {question} / {context}", "novel" to "NOVEL::{question}"),
+                ),
+            ),
+        )
+        val retriever = createRetriever(datasetName = "anony_chs", config = config)
+
+        val prompt = retriever.generatePrompt("Where is {context}?", "Evidence contains {question} and {{literal}}.")
+
+        assertEquals("{example} Where is {context}? / Evidence contains {question} and {{literal}}.", prompt)
+    }
+
+    @Test
+    fun `answer prompt falls back to the matching Python built in template`() {
+        val configFile = Files.createTempFile("retrieval-prompt-fallback", ".json")
+        val configJson = mapper.readTree(Path.of("config/base_config.json").toFile())
+        (configJson.path("prompts") as ObjectNode).remove("retrieval")
+        mapper.writeValue(configFile.toFile(), configJson)
+        val config = ConfigManager(configFile.toString())
+        val expected =
+            mapOf(
+                "novel" to "d20917fb5916e158fda27d4456304f35fceed99b0a4ad5692ce054f9a934e334",
+                "novel_eng" to "66883768cbb8983a7ae4ee2348d6ae445955f0d9d5e274348b6fe924e4460813",
+                "demo" to "c7cb0976b27a35a6890631c77ac6bd59b19bfac613e4bb4d03771cecd33a437e",
+            )
+
+        expected.forEach { (datasetName, digest) ->
+            val retriever = createRetriever(datasetName = datasetName, config = config)
+            val prompt = retriever.generatePrompt("Where is {original}?", "First line\nSecond {line}")
+            assertEquals(digest, HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(prompt.toByteArray())))
+        }
+    }
+
+    @Test
+    fun `answer prompt rejects unknown placeholders and unmatched braces`() {
+        val config = ConfigManager("config/base_config.json")
+        val retriever = createRetriever(datasetName = "demo", config = config)
+        listOf("Question: {question} {unknown}", "{question} }").forEach { template ->
+            config.overrideConfig(mapOf("prompts" to mapOf("retrieval" to mapOf("general" to template))))
+            assertFailsWith<IllegalArgumentException> {
+                retriever.generatePrompt("Where?", "Evidence")
+            }
+        }
     }
 
     @Test
@@ -769,6 +822,31 @@ class KTRetrieverTest {
     }
 
     @Test
+    fun `restore repairs an NPZ from JSON and refreshes vectors when chunk text changes under the same ID`() {
+        val root = Files.createTempDirectory("graphrag-cache-restore")
+        val config = createTestConfig(root)
+        val chunks = root.resolve("output/chunks/restore.txt")
+        val cache = root.resolve("retriever/faiss_cache_new/restore/chunk_embedding_cache.npz")
+        val embedder = HashTextEmbedder()
+        val oldText = "Original matching text"
+        val newText = "Replacement evidence"
+
+        writeChunks(chunks, listOf("c1" to oldText))
+        createRetriever(datasetName = "restore", config = config, rootDir = root)
+        val original = NpzEmbeddingCache.read(cache, embedder.dimensions).getValue("c1")
+        assertTrue(original.contentEquals(embedder.embed(oldText)))
+
+        NpzEmbeddingCache.write(cache, mapOf("c1" to FloatArray(embedder.dimensions) { 8f }), embedder.dimensions)
+        createRetriever(datasetName = "restore", config = config, rootDir = root)
+        assertTrue(NpzEmbeddingCache.read(cache, embedder.dimensions).getValue("c1").contentEquals(original))
+
+        writeChunks(chunks, listOf("c1" to newText))
+        createRetriever(datasetName = "restore", config = config, rootDir = root)
+        val refreshed = NpzEmbeddingCache.read(cache, embedder.dimensions).getValue("c1")
+        assertTrue(refreshed.contentEquals(embedder.embed(newText)))
+    }
+
+    @Test
     fun `buildIndices skips embedding cache persistence when caching disabled`() {
         val root = Files.createTempDirectory("youtu-graphrag-retriever-cache-disabled-test")
         val config = createTestConfig(root)
@@ -980,7 +1058,7 @@ class KTRetrieverTest {
             """
             {
               "modelTag": "stale-model",
-              "dimensions": 3,
+              "dimensions": ${config.embeddings.dimensions},
               "vectors": {
                 "[\"MetaA\", \"links_to\", \"MetaB\"]": [1.0, 0.0, 0.0]
               }
@@ -991,12 +1069,25 @@ class KTRetrieverTest {
             """
             {
               "modelTag": "stale-model",
-              "dimensions": 3,
+              "dimensions": ${config.embeddings.dimensions},
               "vectors": {
                 "c1": [1.0, 0.0, 0.0]
               }
             }
             """.trimIndent(),
+        )
+
+        val dimensions = config.embeddings.dimensions
+        val staleVector = FloatArray(dimensions) { 5f }
+        NpzEmbeddingCache.write(
+            path = cacheRoot.resolve("triple_embedding_cache.npz"),
+            vectorsByKey = mapOf("""["MetaA", "links_to", "MetaB"]""" to staleVector),
+            expectedDimensions = dimensions,
+        )
+        NpzEmbeddingCache.write(
+            path = cacheRoot.resolve("chunk_embedding_cache.npz"),
+            vectorsByKey = mapOf("c1" to staleVector),
+            expectedDimensions = dimensions,
         )
 
         createRetriever(
@@ -1224,8 +1315,10 @@ class KTRetrieverTest {
                         "chunks_dir" to root.resolve("output/chunks").toString(),
                         "logs_dir" to root.resolve("output/logs").toString(),
                     ),
+                "embeddings" to mapOf("provider" to "hash"),
                 "retrieval" to
                     mapOf(
+                        "strategy" to mapOf("algorithm" to "hybrid"),
                         "cache_dir" to root.resolve("retriever/faiss_cache_new").toString(),
                     ),
             ),

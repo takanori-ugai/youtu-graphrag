@@ -7,9 +7,12 @@ import com.youtu.graphrag.server.api.contracts.DatasetsResponse
 import com.youtu.graphrag.shared.ingest.BestEffortDocumentParser
 import com.youtu.graphrag.shared.ingest.DocumentParser
 import com.youtu.graphrag.shared.io.decodeBytesWithDetection
+import com.youtu.graphrag.shared.io.withArtifactLock
+import com.youtu.graphrag.shared.io.writeAtomically
 import io.github.oshai.kotlinlogging.KotlinLogging
 import java.io.InputStream
 import java.io.OutputStream
+import java.nio.file.FileAlreadyExistsException
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardOpenOption
@@ -140,7 +143,7 @@ class DatasetFileService(
     private val faissCacheRoot = rootDir.resolve("retriever/faiss_cache_new")
 
     private fun requireSafeDatasetName(datasetName: String): String {
-        require(Regex("^[A-Za-z0-9_-]+$").matches(datasetName)) {
+        require(Regex("""^[\p{L}\p{N}_-]+$""").matches(datasetName)) {
             "Invalid dataset name"
         }
         return datasetName
@@ -157,8 +160,8 @@ class DatasetFileService(
     ): UploadResult {
         require(tempFiles.isNotEmpty()) { "No files were provided" }
 
-        val datasetName = generateDatasetName(tempFiles.map { it.originalFileName })
-        val uploadDir = dataUploadedDir.resolve(datasetName).apply { createDirectories() }
+        val uploadDir = reserveDatasetDirectory(tempFiles.map { it.originalFileName })
+        val datasetName = uploadDir.name
         val totalFiles = tempFiles.size
 
         val corpusData = mutableListOf<Any>()
@@ -182,7 +185,7 @@ class DatasetFileService(
                         return@forEachIndexed
                     }
 
-                    val filePath = uploadDir.resolve(safeFileName)
+                    val filePath = availableUploadPath(uploadDir, safeFileName)
                     Files.move(tempFile.tempFilePath, filePath, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
 
                     when (extWithDot) {
@@ -272,7 +275,9 @@ class DatasetFileService(
                 }
 
                 val corpusPath = uploadDir.resolve("corpus.json")
-                mapper.writerWithDefaultPrettyPrinter().writeValue(corpusPath.toFile(), corpusData)
+                writeAtomically(corpusPath) { staged ->
+                    mapper.writerWithDefaultPrettyPrinter().writeValue(staged.toFile(), corpusData)
+                }
 
                 val message =
                     buildString {
@@ -401,7 +406,9 @@ class DatasetFileService(
         require(parsed.isObject) { "Schema JSON must be an object" }
 
         schemasDir.createDirectories()
-        mapper.writerWithDefaultPrettyPrinter().writeValue(schemasDir.resolve("$safeDatasetName.json").toFile(), parsed)
+        writeAtomically(schemasDir.resolve("$safeDatasetName.json")) { staged ->
+            mapper.writerWithDefaultPrettyPrinter().writeValue(staged.toFile(), parsed)
+        }
 
         return mapOf(
             "success" to true,
@@ -417,10 +424,14 @@ class DatasetFileService(
         val deletedFiles = mutableListOf<String>()
 
         deleteRecursivelyIfExists(dataUploadedDir.resolve(safeDatasetName), deletedFiles)
-        deletePathIfExists(outputGraphsDir.resolve("${safeDatasetName}_new.json"), deletedFiles)
-        deletePathIfExists(outputChunksDir.resolve("$safeDatasetName.txt"), deletedFiles)
+        val chunks = outputChunksDir.resolve("$safeDatasetName.txt")
+        withArtifactLock(chunks) {
+            deletePathIfExists(outputGraphsDir.resolve("${safeDatasetName}_new.json"), deletedFiles)
+            deletePathIfExists(chunks, deletedFiles)
+        }
         deletePathIfExists(schemasDir.resolve("$safeDatasetName.json"), deletedFiles)
-        deleteRecursivelyIfExists(faissCacheRoot.resolve(safeDatasetName), deletedFiles)
+        val cache = faissCacheRoot.resolve(safeDatasetName)
+        withArtifactLock(cache) { deleteRecursivelyIfExists(cache, deletedFiles) }
 
         return mapOf(
             "success" to true,
@@ -436,10 +447,12 @@ class DatasetFileService(
         }
 
         schemasDir.createDirectories()
-        mapper.writerWithDefaultPrettyPrinter().writeValue(demoSchemaPath.toFile(), demoSchema)
+        writeAtomically(demoSchemaPath) { staged ->
+            mapper.writerWithDefaultPrettyPrinter().writeValue(staged.toFile(), demoSchema)
+        }
     }
 
-    private fun generateDatasetName(fileNames: List<String>): String {
+    private fun reserveDatasetDirectory(fileNames: List<String>): Path {
         val initialName =
             if (fileNames.size == 1) {
                 val rawName = fileNames.single().substringBeforeLast('.', fileNames.single())
@@ -460,14 +473,28 @@ class DatasetFileService(
                 "${fileNames.size}files_$dateString"
             }
 
-        var candidate = initialName
-        var counter = 1
-        while (dataUploadedDir.resolve(candidate).exists()) {
-            candidate = "${initialName}_$counter"
-            counter += 1
+        dataUploadedDir.createDirectories()
+        var counter = if (initialName == "demo") 1 else 0
+        while (true) {
+            val name = if (counter == 0) initialName else "${initialName}_$counter"
+            try {
+                return Files.createDirectory(dataUploadedDir.resolve(name))
+            } catch (_: FileAlreadyExistsException) {
+                counter += 1
+            }
         }
+    }
 
-        return candidate
+    private fun availableUploadPath(directory: Path, filename: String): Path {
+        var candidate = filename
+        val stem = filename.substringBeforeLast('.')
+        val extension = filename.substringAfterLast('.', "")
+        var index = 1
+        while (candidate.equals("corpus.json", ignoreCase = true) || directory.resolve(candidate).exists()) {
+            candidate = "${stem}_$index.$extension"
+            index += 1
+        }
+        return directory.resolve(candidate)
     }
 
     private fun sanitizeUploadFileName(

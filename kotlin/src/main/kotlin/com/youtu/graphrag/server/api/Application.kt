@@ -34,6 +34,9 @@ import io.ktor.utils.io.jvm.javaio.toInputStream
 import io.ktor.websocket.CloseReason
 import io.ktor.websocket.Frame
 import io.ktor.websocket.close
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.runInterruptible
 import kotlinx.serialization.json.Json
 import java.io.InputStream
 import java.nio.file.Files
@@ -245,11 +248,7 @@ fun Application.youtuGraphRagModule() {
 
         post("/api/construct-graph") {
             val request = call.receive<GraphConstructionRequest>()
-            val clientId = call.request.queryParameters["client_id"]
-            if (clientId.isNullOrBlank() || clientId == "default") {
-                call.respond(HttpStatusCode.BadRequest, mapOf("detail" to "Missing or invalid client_id query parameter"))
-                return@post
-            }
+            val clientId = call.request.queryParameters["client_id"] ?: "default"
 
             sendProgressSequence(
                 wsManager = wsManager,
@@ -259,7 +258,10 @@ fun Application.youtuGraphRagModule() {
             )
 
             try {
-                val result = graphConstructionService.constructGraph(request.datasetName)
+                val result =
+                    runInterruptible(Dispatchers.IO) {
+                        graphConstructionService.constructGraph(request.datasetName)
+                    }
                 sendProgressUpdate(
                     wsManager = wsManager,
                     clientId = clientId,
@@ -322,6 +324,8 @@ fun Application.youtuGraphRagModule() {
                     message = "Construction failed: Invalid request",
                 )
                 call.respond(HttpStatusCode.BadRequest, mapOf("detail" to "Invalid request"))
+            } catch (error: CancellationException) {
+                throw error
             } catch (error: Exception) {
                 logger.error(error) { "Graph construction failed for dataset '${request.datasetName}'" }
                 sendProgressUpdate(
@@ -347,11 +351,7 @@ fun Application.youtuGraphRagModule() {
 
         post("/api/ask-question") {
             val request = call.receive<QuestionRequest>()
-            val clientId = call.request.queryParameters["client_id"]
-            if (clientId.isNullOrBlank() || clientId == "default") {
-                call.respond(HttpStatusCode.BadRequest, mapOf("detail" to "Missing or invalid client_id query parameter"))
-                return@post
-            }
+            val clientId = call.request.queryParameters["client_id"] ?: "default"
 
             sendProgressUpdate(
                 wsManager = wsManager,
@@ -585,11 +585,7 @@ fun Application.youtuGraphRagModule() {
                         HttpStatusCode.BadRequest,
                         BaseOperationResponse(success = false, message = "Missing dataset_name path parameter"),
                     )
-            val clientId = call.request.queryParameters["client_id"]
-            if (clientId.isNullOrBlank() || clientId == "default") {
-                call.respond(HttpStatusCode.BadRequest, mapOf("detail" to "Missing or invalid client_id query parameter"))
-                return@post
-            }
+            val clientId = call.request.queryParameters["client_id"] ?: "default"
 
             sendProgressSequence(
                 wsManager = wsManager,
@@ -599,7 +595,9 @@ fun Application.youtuGraphRagModule() {
             )
 
             try {
-                graphConstructionService.reconstructGraph(datasetName)
+                runInterruptible(Dispatchers.IO) {
+                    graphConstructionService.reconstructGraph(datasetName)
+                }
 
                 sendProgressUpdate(
                     wsManager = wsManager,
@@ -657,6 +655,8 @@ fun Application.youtuGraphRagModule() {
                     message = "Reconstruction failed: Invalid request",
                 )
                 call.respond(HttpStatusCode.BadRequest, mapOf("detail" to "Invalid request"))
+            } catch (error: CancellationException) {
+                throw error
             } catch (error: Exception) {
                 logger.error(error) { "Reconstruction failed for '$datasetName'" }
                 sendProgressUpdate(
@@ -684,10 +684,8 @@ fun Application.youtuGraphRagModule() {
             val datasetName = call.parameters["dataset_name"] ?: "demo"
             try {
                 val graphData =
-                    graphConstructionService.loadGraphVisualization(datasetName) ?: run {
-                        call.respond(HttpStatusCode.NotFound, mapOf("detail" to "Graph not found for dataset '$datasetName'"))
-                        return@get
-                    }
+                    graphConstructionService.loadGraphVisualization(datasetName)
+                        ?: graphConstructionService.defaultGraphVisualization()
                 val payload = graphData.toString()
                 call.respondText(payload, ContentType.Application.Json)
             } catch (error: IllegalArgumentException) {

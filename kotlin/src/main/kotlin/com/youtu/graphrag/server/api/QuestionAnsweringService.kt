@@ -8,7 +8,9 @@ import com.youtu.graphrag.shared.llm.LlmClient
 import com.youtu.graphrag.shared.llm.LlmClientFactory
 import com.youtu.graphrag.shared.retriever.IrcotPromptSource
 import com.youtu.graphrag.shared.retriever.KTRetriever
+import com.youtu.graphrag.shared.retriever.renderKnowledgeContext
 import io.github.oshai.kotlinlogging.KotlinLogging
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -21,6 +23,7 @@ import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
 import java.nio.file.Path
+import java.util.Locale
 import kotlin.io.path.exists
 import kotlin.system.measureTimeMillis
 
@@ -33,9 +36,10 @@ data class QaStageUpdate(
     val payload: Map<String, Any?> = emptyMap(),
 )
 
-private data class GraphResolution(
-    val graphPath: Path,
-    val usedDemoFallback: Boolean,
+internal data class PreparedQaDataset(
+    val schemaPath: Path,
+    val graphq: GraphQ,
+    val retriever: KTRetriever,
 )
 
 private data class SubQuestionRetrieval(
@@ -57,12 +61,12 @@ class QuestionAnsweringService(
     private val config: ConfigManager,
     private val rootDir: Path = Path.of("."),
     private val llmClient: LlmClient = LlmClientFactory.fromEnvironment(),
-    private val ircotPromptSource: IrcotPromptSource = IrcotPromptSource.MAIN,
+    private val ircotPromptSource: IrcotPromptSource = IrcotPromptSource.BACKEND,
 ) {
     private val logger = KotlinLogging.logger {}
 
     private fun requireSafeDatasetName(datasetName: String): String {
-        require(Regex("^[A-Za-z0-9_-]+$").matches(datasetName)) {
+        require(Regex("""^[\p{L}\p{N}_-]+$""").matches(datasetName)) {
             "Invalid dataset name"
         }
         return datasetName
@@ -73,26 +77,55 @@ class QuestionAnsweringService(
         question: String,
         onQaUpdate: suspend (QaStageUpdate) -> Unit = {},
     ): QuestionResponse {
-        val safeDatasetName = requireSafeDatasetName(datasetName)
-        val graphResolution =
-            resolveGraphPathWithDemoFallback(safeDatasetName)
-                ?: throw GraphArtifactNotFoundException("Graph not found. Please construct graph first.")
-        val graphPath = graphResolution.graphPath
-        val schemaPath = resolveSchemaPath(safeDatasetName)
+        val dataset = prepareDataset(datasetName)
+        return answerQuestion(dataset, question, onQaUpdate)
+    }
 
-        val graphq = GraphQ(safeDatasetName, config, llmClient = llmClient)
-        val ktRetriever =
-            KTRetriever.createAndBuild(
-                datasetName = safeDatasetName,
-                graphPath = graphPath.toString(),
-                recallPaths = config.retrieval.recallPaths,
-                schemaPath = schemaPath.toString(),
-                topK = config.retrieval.topKFilter,
-                mode = config.triggers.mode,
-                config = config,
-                rootDir = rootDir,
+    internal suspend fun prepareDataset(datasetName: String): PreparedQaDataset =
+        withContext(Dispatchers.IO) {
+            val safeDatasetName = requireSafeDatasetName(datasetName)
+            val cliDataset =
+                if (ircotPromptSource == IrcotPromptSource.MAIN) {
+                    config.getDatasetConfig(safeDatasetName)
+                } else {
+                    null
+                }
+            val configuredGraph = cliDataset?.graphOutput?.takeIf { it.isNotBlank() }
+            val graphPath =
+                if (configuredGraph != null) {
+                    resolvePath(configuredGraph).takeIf { it.exists() }
+                } else {
+                    resolveGraphPathWithDemoFallback(safeDatasetName)
+                } ?: throw GraphArtifactNotFoundException("Graph not found. Please construct graph first.")
+            val schemaPath =
+                cliDataset?.schemaPath?.takeIf { it.isNotBlank() }?.let(::resolvePath)
+                    ?: resolveSchemaPath(safeDatasetName)
+            val retriever =
+                KTRetriever.createAndBuild(
+                    datasetName = safeDatasetName,
+                    graphPath = graphPath.toAbsolutePath().toString(),
+                    recallPaths = config.retrieval.recallPaths,
+                    schemaPath = schemaPath.toAbsolutePath().toString(),
+                    topK = config.retrieval.topKFilter,
+                    mode = if (ircotPromptSource == IrcotPromptSource.BACKEND) "agent" else config.triggers.mode,
+                    config = config,
+                    rootDir = rootDir,
+                )
+            PreparedQaDataset(
+                schemaPath.toAbsolutePath(),
+                GraphQ(safeDatasetName, config, llmClient = llmClient),
+                retriever,
             )
+        }
 
+    internal suspend fun answerQuestion(
+        dataset: PreparedQaDataset,
+        question: String,
+        onQaUpdate: suspend (QaStageUpdate) -> Unit = {},
+    ): QuestionResponse {
+        val (schemaPath, graphq, ktRetriever) = dataset
+        val isBackend = ircotPromptSource == IrcotPromptSource.BACKEND
+        val runIrcot = isBackend || (config.triggers.mode == "agent" && config.retrieval.agent.enableIrcot)
         val decomposition =
             withContext(Dispatchers.IO) {
                 graphq.decompose(question, schemaPath.toString())
@@ -132,14 +165,15 @@ class QuestionAnsweringService(
         val mergedSubQuestionTriples = mutableListOf<TripleEntry>()
         subQuestionRetrievals.forEach { retrieval ->
             mergedSubQuestionTriples += zipTripleEntries(retrieval.triples, retrieval.triplesFormatted)
-            retrieval.chunkIds.forEach { chunkId ->
-                val chunkContent = retrieval.chunkContents[chunkId]
-                if (chunkContent != null) {
-                    chunkById[chunkId] = chunkContent
+            mergeChunkEvidence(chunkById, retrieval.chunkIds, retrieval.chunkContents)
+            val chunkPreview =
+                if (isBackend) {
+                    chunkById.entries.asSequence()
+                        .filterNot { (id, content) -> content == missingChunkContent(id) }
+                        .take(3).map { it.value }.toList()
+                } else {
+                    retrieval.chunkIds.mapNotNull(chunkById::get).take(3)
                 }
-            }
-
-            val chunkPreview = retrieval.chunkIds.mapNotNull { retrieval.chunkContents[it] }.take(3)
 
             val step =
                 ReasoningStep(
@@ -170,31 +204,33 @@ class QuestionAnsweringService(
             )
         }
 
-        val topLimit = config.retrieval.topKFilter.coerceAtLeast(1)
-        val initialTripleEntries = selectTopTriplesForQuestion(mergedSubQuestionTriples, question, topLimit)
+        val topLimit = config.retrieval.topKFilter.coerceAtLeast(0)
+        val uniqueTriples = mergedSubQuestionTriples.distinctBy { it.raw }
+        val initialTripleEntries =
+            if (isBackend) {
+                uniqueTriples
+            } else {
+                rerankCliEvidence(uniqueTriples, question, topLimit, rerankAbove = 20) { it.formatted }
+            }
         initialTripleEntries.forEach { entry ->
             tripleEntriesByRaw.putIfAbsent(entry.raw, entry.formatted)
         }
 
-        val initialChunkIds = selectTopChunkIdsForQuestion(chunkById, question, topLimit)
-        val trimmedChunkById = linkedMapOf<String, String>()
-        initialChunkIds.forEach { chunkId ->
-            val content = chunkById[chunkId]
-            if (content != null) {
-                trimmedChunkById[chunkId] = content
-            }
+        if (!isBackend) {
+            val selectedChunks =
+                rerankCliEvidence(chunkById.entries.toList(), question, topLimit) { it.value }
+            val trimmedChunkById = selectedChunks.associate { it.key to it.value }
+            chunkById.clear()
+            chunkById.putAll(trimmedChunkById)
         }
-        chunkById.clear()
-        chunkById.putAll(trimmedChunkById)
 
         val initialTriplesFormatted = tripleEntriesByRaw.values.toList()
         val initialChunks = chunkById.values.toList()
+        val noInitialEvidence = !isBackend && initialTriplesFormatted.isEmpty() && initialChunks.isEmpty()
         val initialContext =
-            ktRetriever.buildKnowledgeContext(
-                triples = initialTriplesFormatted,
-                chunks = initialChunks,
-                tripleLimit = Int.MAX_VALUE,
-                chunkLimit = Int.MAX_VALUE,
+            evidenceContext(
+                triples = if (noInitialEvidence) listOf(NO_RELEVANT_TRIPLES) else initialTriplesFormatted,
+                chunks = if (noInitialEvidence) listOf(NO_RELEVANT_CHUNKS) else initialChunks,
             )
         val initialAnswer =
             generateAnswerWithFallback(
@@ -203,19 +239,21 @@ class QuestionAnsweringService(
             )
         var finalAnswer = initialAnswer
 
-        reasoningSteps.add(
-            ReasoningStep(
-                type = "initial_answer",
-                question = question,
-                triples = initialTriplesFormatted.take(10),
-                triplesCount = tripleEntriesByRaw.size,
-                chunkContents = initialChunks.take(3),
-                chunksCount = initialChunks.size,
-                thought = initialAnswer.take(300),
-            ),
-        )
+        if (!isBackend) {
+            reasoningSteps.add(
+                ReasoningStep(
+                    type = "initial_answer",
+                    question = question,
+                    triples = initialTriplesFormatted.take(10),
+                    triplesCount = tripleEntriesByRaw.size,
+                    chunkContents = initialChunks.take(3),
+                    chunksCount = initialChunks.size,
+                    thought = initialAnswer.take(300),
+                ),
+            )
+        }
 
-        if (shouldRunIrcot()) {
+        if (runIrcot) {
             onQaUpdate(
                 QaStageUpdate(
                     stage = "ircot_start",
@@ -223,11 +261,12 @@ class QuestionAnsweringService(
                 ),
             )
 
-            val thoughts = mutableListOf("Initial analysis (noagent mode): $initialAnswer")
+            val thoughts =
+                mutableListOf(
+                    if (isBackend) "Initial: ${initialAnswer.takeCodePoints(200)}" else "Initial analysis (noagent mode): $initialAnswer",
+                )
             var currentQuery = question
-            val maxSteps =
-                config.retrieval.agent.maxSteps
-                    .coerceAtLeast(1)
+            val maxSteps = config.retrieval.agent.maxSteps
 
             for (stepIndex in 1..maxSteps) {
                 var thought = ""
@@ -237,11 +276,9 @@ class QuestionAnsweringService(
                 val stepElapsedMs =
                     measureTimeMillis {
                         val loopContext =
-                            ktRetriever.buildKnowledgeContext(
-                                triples = triplesSnapshotBefore,
+                            evidenceContext(
+                                triples = withInitialFallback(triplesSnapshotBefore, noInitialEvidence),
                                 chunks = chunksSnapshotBefore,
-                                tripleLimit = Int.MAX_VALUE,
-                                chunkLimit = Int.MAX_VALUE,
                             )
                         val previousThoughts = thoughts.joinToString(" | ").ifBlank { "None" }
                         val ircotPrompt =
@@ -260,25 +297,22 @@ class QuestionAnsweringService(
                                 "The new query is: ${buildFollowUpQuery(question, currentQuery, thoughts)}"
                             }
                         thought =
-                            withContext(Dispatchers.IO) {
-                                llmClient.complete(ircotPrompt)
-                            }.trim()
-                                .ifBlank { heuristicFallback }
+                            generateAnswerWithFallback(
+                                prompt = ircotPrompt,
+                                fallback = if (isBackend) "" else heuristicFallback,
+                            )
                     }
 
-                thoughts.add(thought)
-
-                val triplesSnapshotAfter = tripleEntriesByRaw.values.toList()
-                val chunksSnapshotAfter = chunkById.values.toList()
+                thoughts.add(if (isBackend) thought.takeCodePoints(400) else thought)
 
                 val ircotStep =
                     ReasoningStep(
                         type = "ircot_step",
                         question = currentQuery,
-                        triples = triplesSnapshotAfter.take(10),
-                        triplesCount = triplesSnapshotAfter.size,
-                        chunkContents = chunksSnapshotAfter.take(3),
-                        chunksCount = chunksSnapshotAfter.size,
+                        triples = triplesSnapshotBefore.take(10),
+                        triplesCount = triplesSnapshotBefore.size,
+                        chunkContents = formatEvidenceChunks(chunksSnapshotBefore.take(3)),
+                        chunksCount = chunksSnapshotBefore.size,
                         processingTime = stepElapsedMs / 1000.0,
                         thought = thought.take(300),
                     )
@@ -302,12 +336,12 @@ class QuestionAnsweringService(
                     break
                 }
 
-                if (!containsNewQueryMarker(thought)) {
-                    finalAnswer = finalAnswer.ifBlank { thought }
-                    break
-                }
-
-                val newQuery = extractNewQuery(thought)
+                val newQuery =
+                    when {
+                        containsNewQueryMarker(thought) -> extractNewQuery(thought, firstLineOnly = isBackend)
+                        isBackend -> null
+                        else -> thought
+                    }
                 if (newQuery.isNullOrBlank() || isRepeatedQuery(newQuery, currentQuery)) {
                     finalAnswer = finalAnswer.ifBlank { thought }
                     break
@@ -315,9 +349,17 @@ class QuestionAnsweringService(
 
                 currentQuery = newQuery
                 val (additionalRetrieval, _) =
-                    ktRetriever.processRetrievalResults(
-                        question = newQuery,
-                    )
+                    try {
+                        withContext(Dispatchers.IO) {
+                            ktRetriever.processRetrievalResults(question = newQuery)
+                        }
+                    } catch (error: CancellationException) {
+                        throw error
+                    } catch (error: Exception) {
+                        if (!isBackend) throw error
+                        logger.warn(error) { "Iterative retrieval failed" }
+                        break
+                    }
                 mergeRetrieval(
                     retrievalResults = additionalRetrieval,
                     tripleEntriesByRaw = tripleEntriesByRaw,
@@ -326,44 +368,40 @@ class QuestionAnsweringService(
             }
         }
 
-        val finalTriples = tripleEntriesByRaw.keys.toList()
-        val finalTriplesFormatted = tripleEntriesByRaw.values.toList()
-        val finalChunks = chunkById.values.toList()
-        val responseTriples =
-            if (graphResolution.usedDemoFallback) {
-                emptyList()
-            } else {
-                finalTriples
-            }
+        val finalTriples = tripleEntriesByRaw.keys.toList().let { if (isBackend) it.take(BACKEND_TRIPLE_LIMIT) else it }
+        val finalChunks = chunkById.values.toList().let { if (isBackend) it.take(BACKEND_CHUNK_LIMIT) else it }
 
-        val finalContext = buildFinalKnowledgeContext(finalTriplesFormatted, finalChunks)
-        finalAnswer =
-            generateAnswerWithFallback(
-                prompt = ktRetriever.generatePrompt(question, finalContext),
-                fallback = finalAnswer.ifBlank { synthesizeAnswer(finalTriples, finalChunks) },
-            )
-
-        logger.info {
-            "Answered question for dataset '$datasetName' with ${finalTriples.size} triples and ${finalChunks.size} chunks"
+        if (!isBackend && config.triggers.mode == "agent") {
+            val finalContext =
+                evidenceContext(
+                    triples = withInitialFallback(tripleEntriesByRaw.values.toList(), noInitialEvidence),
+                    chunks = finalChunks,
+                    final = true,
+                )
+            finalAnswer =
+                generateAnswerWithFallback(
+                    prompt = ktRetriever.generatePrompt(question, finalContext),
+                    fallback = finalAnswer.ifBlank { synthesizeAnswer(finalTriples, finalChunks) },
+                )
         }
+
+        logger.info { "Answered question with ${finalTriples.size} triples and ${finalChunks.size} chunks" }
 
         return QuestionResponse(
             answer = finalAnswer,
             subQuestions = subQuestions,
-            retrievedTriples = responseTriples,
-            retrievedChunks = finalChunks,
+            retrievedTriples = finalTriples,
+            retrievedChunks = formatEvidenceChunks(finalChunks),
             reasoningSteps = reasoningSteps,
             visualizationData =
                 buildVisualizationData(
                     subQuestions = subQuestions,
                     reasoningSteps = reasoningSteps,
-                    finalTriples = responseTriples,
+                    finalTriples = finalTriples,
                     finalChunks = finalChunks,
                 ),
         )
     }
-
-    private fun shouldRunIrcot(): Boolean = config.triggers.mode == "agent" && config.retrieval.agent.enableIrcot
 
     private suspend fun generateAnswerWithFallback(
         prompt: String,
@@ -372,10 +410,14 @@ class QuestionAnsweringService(
         val maxRetries = 20
         repeat(maxRetries) {
             val response =
-                runCatching {
-                    withContext(Dispatchers.IO) { llmClient.complete(prompt) }
-                }.getOrDefault("")
-                    .trim()
+                try {
+                    withContext(Dispatchers.IO) { llmClient.complete(prompt) }.trim()
+                } catch (error: CancellationException) {
+                    throw error
+                } catch (error: Exception) {
+                    logger.debug(error) { "Answer generation attempt failed" }
+                    ""
+                }
             if (response.isNotBlank()) {
                 return response
             }
@@ -413,7 +455,10 @@ class QuestionAnsweringService(
 
     private fun containsNewQueryMarker(thought: String): Boolean = thought.contains(NEW_QUERY_MARKER, ignoreCase = true)
 
-    private fun extractNewQuery(thought: String): String? {
+    private fun extractNewQuery(
+        thought: String,
+        firstLineOnly: Boolean,
+    ): String? {
         val marker = NEW_QUERY_MARKER
         val index = thought.indexOf(marker, ignoreCase = true)
         if (index < 0) {
@@ -425,14 +470,8 @@ class QuestionAnsweringService(
                 .substring(index + marker.length)
                 .replace("`", "")
 
-        val normalized =
-            tail
-                .lineSequence()
-                .map { line -> line.trim() }
-                .firstOrNull { line -> line.isNotBlank() }
-                ?.trim('"', '\'')
-                .orEmpty()
-                .trim()
+        val query = if (firstLineOnly) tail.trim().lineSequence().first() else tail
+        val normalized = query.trim().trim('"', '\'').trim()
 
         return normalized.ifBlank { null }
     }
@@ -511,10 +550,9 @@ class QuestionAnsweringService(
             triplesFormatted = triples,
             chunkIds = chunkIds,
             chunkContents =
-                parseChunkContentMap(
-                    chunkIds = chunkIds,
-                    chunkContentsRaw = retrievalResults["chunk_contents"],
-                    chunkContentsByIdRaw = null,
+                readChunkEvidence(
+                    chunkIds,
+                    retrievalResults["chunk_contents_by_id"] ?: retrievalResults["chunk_contents"],
                 ),
             processingTime = retrievalTime,
         )
@@ -529,21 +567,12 @@ class QuestionAnsweringService(
         val triplesFormatted = parseStringList(retrievalResults["triples_formatted"]).ifEmpty { triples }
         val chunkIds = parseStringList(retrievalResults["chunk_ids"])
         val chunkContents =
-            parseChunkContentMap(
-                chunkIds = chunkIds,
-                chunkContentsRaw = retrievalResults["chunk_contents"],
-                chunkContentsByIdRaw = null,
-            )
+            readChunkEvidence(chunkIds, retrievalResults["chunk_contents_by_id"] ?: retrievalResults["chunk_contents"])
 
         zipTripleEntries(triples, triplesFormatted).forEach { entry ->
             tripleEntriesByRaw.putIfAbsent(entry.raw, entry.formatted)
         }
-        chunkIds.forEach { chunkId ->
-            val content = chunkContents[chunkId]
-            if (content != null) {
-                chunkById[chunkId] = content
-            }
-        }
+        mergeChunkEvidence(chunkById, chunkIds, chunkContents)
     }
 
     private fun synthesizeAnswer(
@@ -561,16 +590,30 @@ class QuestionAnsweringService(
         return "I do not have enough knowledge context to answer this question."
     }
 
-    private fun buildFinalKnowledgeContext(
+    private fun evidenceContext(
         triples: List<String>,
         chunks: List<String>,
+        final: Boolean = false,
     ): String =
-        buildString {
-            append("=== Final Triples ===\n")
-            append(triples.joinToString("\n"))
-            append("\n=== Final Chunks ===\n")
-            append(chunks.joinToString("\n"))
+        if (ircotPromptSource == IrcotPromptSource.BACKEND) {
+            renderKnowledgeContext(
+                triples = triples.take(BACKEND_TRIPLE_LIMIT),
+                chunks = formatEvidenceChunks(chunks.take(BACKEND_CHUNK_LIMIT)),
+                chunkSeparator = "\n---\n",
+            )
+        } else {
+            renderKnowledgeContext(triples, chunks, final = final)
         }
+
+    private fun formatEvidenceChunks(chunks: List<String>): List<String> =
+        if (ircotPromptSource == IrcotPromptSource.BACKEND) {
+            chunks.mapIndexed { index, content -> "[Chunk ${index + 1}] $content" }
+        } else {
+            chunks
+        }
+
+    private fun withInitialFallback(triples: List<String>, noInitialEvidence: Boolean): List<String> =
+        if (noInitialEvidence) listOf(NO_RELEVANT_TRIPLES) + triples else triples
 
     private fun buildFollowUpQuery(
         originalQuestion: String,
@@ -614,69 +657,6 @@ class QuestionAnsweringService(
                     ?: rawNormalized
             TripleEntry(raw = rawNormalized, formatted = formatted)
         }
-    }
-
-    private fun selectTopTriplesForQuestion(
-        entries: List<TripleEntry>,
-        question: String,
-        topLimit: Int,
-    ): List<TripleEntry> {
-        if (entries.isEmpty()) {
-            return emptyList()
-        }
-        if (entries.size <= topLimit) {
-            return entries
-        }
-
-        val keywords =
-            question
-                .lowercase()
-                .split(Regex("\\s+"))
-                .filter { it.isNotBlank() }
-                .toSet()
-        val scored =
-            entries.mapIndexed { index, entry ->
-                val tripleLower = entry.formatted.lowercase()
-                val score = keywords.count { keyword -> keyword in tripleLower }
-                Triple(entry, score, index)
-            }
-
-        return scored
-            .sortedWith(compareByDescending<Triple<TripleEntry, Int, Int>> { it.second }.thenBy { it.third })
-            .take(topLimit)
-            .map { it.first }
-    }
-
-    private fun selectTopChunkIdsForQuestion(
-        chunksById: Map<String, String>,
-        question: String,
-        topLimit: Int,
-    ): List<String> {
-        if (chunksById.isEmpty()) {
-            return emptyList()
-        }
-        val orderedIds = chunksById.keys.toList()
-        if (orderedIds.size <= topLimit) {
-            return orderedIds
-        }
-
-        val keywords =
-            question
-                .lowercase()
-                .split(Regex("\\s+"))
-                .filter { it.isNotBlank() }
-                .toSet()
-        val scored =
-            orderedIds.mapIndexed { index, chunkId ->
-                val chunkLower = chunksById[chunkId].orEmpty().lowercase()
-                val score = keywords.count { keyword -> keyword in chunkLower }
-                Triple(chunkId, score, index)
-            }
-
-        return scored
-            .sortedWith(compareByDescending<Triple<String, Int, Int>> { it.second }.thenBy { it.third })
-            .take(topLimit)
-            .map { it.first }
     }
 
     private fun buildVisualizationData(
@@ -842,6 +822,32 @@ class QuestionAnsweringService(
     }
 
     private fun parseTriple(triple: String): Triple<String, String, String>? {
+        if (triple.startsWith("(")) {
+            val body = triple.substringBeforeLast(" [score:").trimEnd()
+            if (!body.endsWith(")")) return null
+            val fields = mutableListOf<String>()
+            var start = 1
+            var depth = 0
+            for (index in 1 until body.lastIndex) {
+                when (body[index]) {
+                    '[', '(', '{' -> depth++
+                    ']', ')', '}' -> depth--
+                    ',' -> {
+                        if (depth == 0) {
+                            fields.add(body.substring(start, index).trim())
+                            start = index + 1
+                        }
+                    }
+                }
+            }
+            fields.add(body.substring(start, body.lastIndex).trim())
+            return if (fields.size == 3 && fields.all { it.isNotBlank() }) {
+                Triple(fields[0], fields[1], fields[2])
+            } else {
+                null
+            }
+        }
+
         val quotedParts = Regex("\"([^\"]*)\"").findAll(triple).map { it.groupValues[1] }.toList()
         if (quotedParts.size == 3) {
             return Triple(quotedParts[0], quotedParts[1], quotedParts[2])
@@ -866,25 +872,9 @@ class QuestionAnsweringService(
         }
     }
 
-    private fun resolveGraphPathWithDemoFallback(datasetName: String): GraphResolution? {
-        val datasetGraph = resolvePath("${config.output.graphsDir}/${datasetName}_new.json")
-        if (datasetGraph.exists()) {
-            return GraphResolution(
-                graphPath = datasetGraph,
-                usedDemoFallback = false,
-            )
-        }
-
-        val demoGraph = resolvePath("${config.output.graphsDir}/demo_new.json")
-        if (demoGraph.exists()) {
-            return GraphResolution(
-                graphPath = demoGraph,
-                usedDemoFallback = true,
-            )
-        }
-
-        return null
-    }
+    private fun resolveGraphPathWithDemoFallback(datasetName: String): Path? =
+        resolvePath("${config.output.graphsDir}/${datasetName}_new.json").takeIf { it.exists() }
+            ?: resolvePath("${config.output.graphsDir}/demo_new.json").takeIf { it.exists() }
 
     private fun resolveSchemaPath(datasetName: String): Path {
         val datasetSchema = resolvePath("schemas/$datasetName.json")
@@ -932,79 +922,56 @@ class QuestionAnsweringService(
         return raw.mapNotNull { it?.toString() }
     }
 
-    private fun parseChunkContentMap(raw: Any?): Map<String, String> =
-        parseChunkContentMap(
-            chunkIds = emptyList(),
-            chunkContentsRaw = raw,
-            chunkContentsByIdRaw = null,
-        )
-
-    private fun parseChunkContentMap(
-        chunkIds: List<String>,
-        chunkContentsRaw: Any?,
-        chunkContentsByIdRaw: Any?,
-    ): Map<String, String> {
-        val byId = parseStringMap(chunkContentsByIdRaw)
-        if (byId.isNotEmpty()) {
-            val ordered = linkedMapOf<String, String>()
-            chunkIds.forEach { chunkId ->
-                ordered[chunkId] = byId[chunkId] ?: "[Missing content for chunk $chunkId]"
-            }
-            byId.forEach { (chunkId, content) ->
-                if (chunkId !in ordered) {
-                    ordered[chunkId] = content
-                }
-            }
-            return ordered
-        }
-
-        when (chunkContentsRaw) {
-            is Map<*, *> -> {
-                val map = parseStringMap(chunkContentsRaw)
-                if (chunkIds.isEmpty()) {
-                    return map
-                }
-                val ordered = linkedMapOf<String, String>()
-                chunkIds.forEach { chunkId ->
-                    ordered[chunkId] = map[chunkId] ?: "[Missing content for chunk $chunkId]"
-                }
-                map.forEach { (chunkId, content) ->
-                    if (chunkId !in ordered) {
-                        ordered[chunkId] = content
-                    }
-                }
-                return ordered
-            }
-
-            is List<*> -> {
-                if (chunkIds.isEmpty()) {
-                    return emptyMap()
-                }
-                val contentValues = chunkContentsRaw.map { value -> value?.toString().orEmpty() }
-                return chunkIds
-                    .mapIndexed { index, chunkId ->
-                        val content = contentValues.getOrNull(index)?.takeIf { it.isNotBlank() } ?: "[Missing content for chunk $chunkId]"
-                        chunkId to content
-                    }.toMap(linkedMapOf())
-            }
-
-            else -> {
-                return emptyMap()
-            }
-        }
-    }
-
-    private fun parseStringMap(raw: Any?): Map<String, String> {
-        if (raw !is Map<*, *>) {
-            return emptyMap()
-        }
-        return raw.entries
-            .filter { (key, value) -> key != null && value != null }
-            .associate { (key, value) -> key.toString() to value.toString() }
-    }
-
     companion object {
+        private const val BACKEND_TRIPLE_LIMIT = 20
+        private const val BACKEND_CHUNK_LIMIT = 10
+        private const val NO_RELEVANT_TRIPLES = "No relevant information found"
+        private const val NO_RELEVANT_CHUNKS = "No relevant chunks found"
         private const val FINAL_ANSWER_MARKER = "So the answer is:"
         private const val NEW_QUERY_MARKER = "The new query is:"
     }
 }
+
+internal fun <T> rerankCliEvidence(
+    evidence: List<T>,
+    question: String,
+    topLimit: Int,
+    rerankAbove: Int = topLimit,
+    text: (T) -> String,
+): List<T> {
+    if (evidence.size <= rerankAbove) return evidence
+    val keywords = question.lowercase(Locale.ROOT).split(Regex("(?U)\\s+")).filter { it.isNotEmpty() }.toSet()
+    return evidence.map { item ->
+        val content = text(item).lowercase(Locale.ROOT)
+        item to keywords.count { it in content }
+    }.sortedByDescending { it.second }.take(topLimit).map { it.first }
+}
+
+internal fun readChunkEvidence(ids: List<String>, raw: Any?): Map<String, String> =
+    buildMap {
+        ids.forEachIndexed { index, id ->
+            val content =
+                when (raw) {
+                    is List<*> -> raw.getOrNull(index)
+                    is Map<*, *> -> raw[id]
+                    else -> null
+                }
+            if (content != null) put(id, content.toString())
+        }
+    }
+
+internal fun mergeChunkEvidence(
+    target: MutableMap<String, String>,
+    ids: List<String>,
+    contents: Map<String, String>,
+) {
+    ids.forEach { id ->
+        val content = contents[id]
+        if (content == null) target.putIfAbsent(id, missingChunkContent(id)) else target[id] = content
+    }
+}
+
+private fun missingChunkContent(id: String): String = "[Missing content for chunk $id]"
+
+private fun String.takeCodePoints(limit: Int): String =
+    substring(0, offsetByCodePoints(0, minOf(limit, codePointCount(0, length))))

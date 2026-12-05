@@ -4,6 +4,8 @@ import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.module.kotlin.registerKotlinModule
 import com.youtu.graphrag.shared.config.ConfigManager
 import io.github.oshai.kotlinlogging.KotlinLogging
+import dev.langchain4j.data.segment.TextSegment
+import dev.langchain4j.model.embedding.onnx.allminilml6v2.AllMiniLmL6V2EmbeddingModel
 import java.net.URI
 import java.net.http.HttpClient
 import java.net.http.HttpRequest
@@ -94,14 +96,35 @@ class OpenAiTextEmbedder(
     }
 }
 
+internal object MiniLmTextEmbedder : TextEmbedder {
+    private val embeddingModel by lazy { AllMiniLmL6V2EmbeddingModel() }
+    override val dimensions = 384
+    override val modelTag = "onnx:all-MiniLM-L6-v2"
+    val modelNames = setOf("all-MiniLM-L6-v2", "sentence-transformers/all-MiniLM-L6-v2")
+
+    override fun embed(text: String): FloatArray = embedAll(listOf(text)).single()
+
+    override fun embedAll(texts: List<String>): List<FloatArray> {
+        val nonBlank = texts.filter { it.isNotBlank() }
+        val embedded =
+            if (nonBlank.isEmpty()) {
+                emptyList()
+            } else {
+                embeddingModel.embedAll(nonBlank.map(TextSegment::from)).content().map { it.vector() }
+            }.iterator()
+        return texts.map { text -> if (text.isBlank()) FloatArray(dimensions) else embedded.next() }
+    }
+}
+
 object RetrieverEmbedderFactory {
     private val logger = KotlinLogging.logger {}
 
     fun fromConfig(
         config: ConfigManager,
         env: Map<String, String> = System.getenv(),
+        defaultModelName: String = config.embeddings.modelName,
     ): TextEmbedder {
-        val modelName = env.firstNonBlank("EMBEDDING_MODEL") ?: config.embeddings.modelName
+        val modelName = env.firstNonBlank("EMBEDDING_MODEL") ?: defaultModelName
         val dimensions =
             env.firstNonBlank("EMBEDDING_DIMENSIONS")?.toIntOrNull()?.coerceAtLeast(1)
                 ?: config.embeddings.dimensions.coerceAtLeast(1)
@@ -109,6 +132,13 @@ object RetrieverEmbedderFactory {
         val provider = (env.firstNonBlank("EMBEDDING_PROVIDER") ?: config.embeddings.provider).lowercase()
 
         return when (provider) {
+            "minilm" -> {
+                require(modelName in MiniLmTextEmbedder.modelNames) {
+                    "The minilm provider supports all-MiniLM-L6-v2. Configure another embedding provider for '$modelName'."
+                }
+                MiniLmTextEmbedder
+            }
+
             "openai",
             "openai_compatible",
             -> createOpenAiEmbedder(config, env, modelName, dimensions, fallback)

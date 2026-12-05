@@ -10,7 +10,7 @@ import scipy.sparse as sp
 import torch
 import json_repair
 from sentence_transformers import SentenceTransformer
-from sklearn.cluster import KMeans
+from scipy.spatial.distance import cdist
 from sklearn.metrics.pairwise import cosine_similarity
 
 from utils import call_llm_api
@@ -23,6 +23,40 @@ try:
     from config import get_config
 except ImportError:
     get_config = None
+
+
+def deterministic_kmeans(points, count):
+    """Use the same center initialization and assignment order as the JVM port."""
+    best_labels, best_loss = None, float("inf")
+    stride = (len(points) + 4) // 5
+    rows = np.arange(len(points))
+    for attempt in range(5):
+        seeds = [(42 + attempt * stride) % len(points)]
+        nearest = cdist(points, points[seeds], "sqeuclidean")[:, 0]
+        while len(seeds) < count:
+            seeds.append(int(nearest.argmax()))
+            nearest = np.minimum(nearest, cdist(points, points[seeds[-1:]], "sqeuclidean")[:, 0])
+
+        centers = points[seeds].copy()
+        previous = None
+        for _ in range(300):
+            distances = cdist(points, centers, "sqeuclidean")
+            labels = distances.argmin(axis=1)
+            if previous is not None and np.array_equal(previous, labels):
+                break
+            previous = labels
+            sums = np.zeros_like(centers)
+            np.add.at(sums, labels, points)
+            sizes = np.bincount(labels, minlength=count)
+            active = sizes > 0
+            centers[active] = sums[active] / sizes[active, None]
+
+        distances = cdist(points, centers, "sqeuclidean")
+        labels = distances.argmin(axis=1)
+        loss = sum(distances[rows, labels].tolist())
+        if loss < best_loss:
+            best_labels, best_loss = labels, loss
+    return best_labels
 
 
 class FastTreeComm:
@@ -98,7 +132,7 @@ class FastTreeComm:
             neighbor_name = self.graph.nodes[neighbor]["properties"]["name"]
             triples.append(f"{node_name} {rel} {neighbor_name}")
             
-        result = list(set(triples))
+        result = list(dict.fromkeys(triples))
         self.triple_strings_cache[node_id] = result
         return result
 
@@ -153,10 +187,9 @@ class FastTreeComm:
         if node_count <= 1:
             return np.eye(node_count)
 
-        embeddings = self.get_triple_embeddings_batch(level_nodes)
-        
-        embeddings_normalized = embeddings / (np.linalg.norm(embeddings, axis=1, keepdims=True) + 1e-9)
-        semantic_sim_matrix = np.dot(embeddings_normalized, embeddings_normalized.T)
+        embeddings = self.get_triple_embeddings_batch(level_nodes).astype(np.float64)
+        norms = np.linalg.norm(embeddings, axis=1)
+        semantic_sim_matrix = (embeddings @ embeddings.T) / (np.outer(norms, norms) + 1e-9)
 
         structural_sim_matrix = self._compute_jaccard_matrix_vectorized(level_nodes)
         
@@ -165,185 +198,64 @@ class FastTreeComm:
         return sim_matrix
 
     def _fast_clustering(self, level_nodes, n_clusters=None):
-        if len(level_nodes) <= 2:
+        if len(level_nodes) <= 2 or n_clusters == 1:
             return {0: level_nodes}
-        
+
+        points = self.get_triple_embeddings_batch(level_nodes).astype(np.float64)
         if n_clusters is None:
-            base_clusters = len(level_nodes) // 10
-            n_clusters = min(max(2, base_clusters), len(level_nodes) // 2, 200)
-        
-        embeddings = self.get_triple_embeddings_batch(level_nodes)
-        
-        kmeans = KMeans(n_clusters=n_clusters, random_state=42, n_init=5)
-        cluster_labels = kmeans.fit_predict(embeddings)
-        
-        clusters = defaultdict(list)
-        for node, label in zip(level_nodes, cluster_labels):
-            clusters[label].append(node)
-        
-        return dict(clusters)
+            n_clusters = min(max(2, len(level_nodes) // 10), len(level_nodes) // 2, 200)
+        n_clusters = min(n_clusters, len(np.unique(points, axis=0)))
+        if n_clusters <= 1:
+            return {0: level_nodes}
+
+        groups = defaultdict(list)
+        for node, label in zip(level_nodes, deterministic_kmeans(points, n_clusters)):
+            groups[int(label)].append(node)
+        return dict(groups)
 
     def detect_communities(self, level_nodes, max_iter=1, merge_threshold=0.5, max_total_communities=None):
-        if len(level_nodes) <= 1:
-            return {0: level_nodes} if level_nodes else {}
-
-        # 从配置中读取 max_total_communities，如果没有配置则使用默认值
+        if not level_nodes:
+            return {}
         if max_total_communities is None:
-            if self.config and hasattr(self.config.tree_comm, 'max_total_communities'):
-                max_total_communities = self.config.tree_comm.max_total_communities
-            else:
-                # 原有的默认逻辑：节点数的1/3，最少5个，最多200个
-                max_total_communities = min(max(5, len(level_nodes) // 3), 200)
+            configured = getattr(getattr(self.config, "tree_comm", None), "max_total_communities", None)
+            max_total_communities = configured if configured is not None else min(max(5, len(level_nodes) // 3), 200)
 
-        initial_clusters = self._fast_clustering(level_nodes)
-        final_communities = {}
-        comm_id = 0
-        
-        # 按簇大小排序，优先处理大簇（确保大簇能得到细分机会）
-        sorted_clusters = sorted(initial_clusters.items(), key=lambda x: len(x[1]), reverse=True)
-        processed_cluster_ids = set()
-        
-        for cluster_id, cluster_nodes in sorted_clusters:
-            processed_cluster_ids.add(cluster_id)
-            
-            if len(cluster_nodes) <= 3:
-                final_communities[comm_id] = cluster_nodes
-                comm_id += 1
-            else:
-                # 检查是否还有剩余配额进行细分
-                if len(final_communities) >= max_total_communities:
-                    # 配额已满，将剩余簇直接作为社区，不再细分
-                    final_communities[comm_id] = cluster_nodes
-                    comm_id += 1
-                else:
-                    sub_communities = self._refine_cluster(cluster_nodes, max_iter, merge_threshold)
-                    for sub_comm in sub_communities.values():
-                        final_communities[comm_id] = sub_comm
-                        comm_id += 1
-                        
-                        # 如果社区数量已经达到上限，停止细分
-                        if len(final_communities) >= max_total_communities:
-                            break
-                    
-                    # 如果达到上限，将剩余未处理的簇直接添加为社区
-                    if len(final_communities) >= max_total_communities:
-                        for remaining_cluster_id, remaining_nodes in sorted_clusters:
-                            if remaining_cluster_id not in processed_cluster_ids:
-                                if len(final_communities) < max_total_communities:
-                                    final_communities[comm_id] = remaining_nodes
-                                    comm_id += 1
-                                else:
-                                    break
-                        break
-        
-        logger.info(f"Generated {len(final_communities)} communities from {len(level_nodes)} nodes")
-        return final_communities
+        count = min(max(2, len(level_nodes) // 10), max(1, len(level_nodes) // 2), 200, max_total_communities)
+        initial_clusters = sorted(self._fast_clustering(level_nodes, count).values(), key=len, reverse=True)
+        communities = []
+        for index, cluster in enumerate(initial_clusters):
+            slots = max_total_communities - len(communities) - (len(initial_clusters) - index - 1)
+            refined = self._refine_cluster(cluster, max_iter, merge_threshold) if len(cluster) > 3 and slots > 1 else [cluster]
+            communities.extend(refined if len(refined) <= slots else [cluster])
+        communities.sort(key=lambda members: (-len(members), self.node_names[members[0]]))
+        return dict(enumerate(communities))
 
     def _refine_cluster(self, cluster_nodes, max_iter, merge_threshold):
-        if len(cluster_nodes) <= 3:
-            return {0: cluster_nodes}
+        clusters = list(self._fast_clustering(cluster_nodes).values())
+        threshold = max(0.5, merge_threshold)
 
-        initial_clusters = self._fast_clustering(cluster_nodes)
-        
-        if len(initial_clusters) == 1:
-            return initial_clusters
-        
-        cluster_centers = {}
-        for cluster_id, nodes in initial_clusters.items():
-            center = self._compute_community_center(nodes)
-            cluster_centers[cluster_id] = center
-        
-        center_nodes = list(cluster_centers.values())
-        center_sim_matrix = self._compute_sim_matrix(center_nodes)
-        
-        center_to_idx = {center: idx for idx, center in enumerate(center_nodes)}
-
-        current_clusters = initial_clusters.copy()
-        current_centers = cluster_centers.copy()
-        
-        for iteration in range(max_iter):
-            changed = False
-            
-            cluster_ids = list(current_clusters.keys())
-            n_clusters = len(cluster_ids)
-            
-            cluster_similarities = []
-            
-            for i in range(n_clusters):
-                for j in range(i + 1, n_clusters):
-                    cluster1_id = cluster_ids[i]
-                    cluster2_id = cluster_ids[j]
-                    
-                    center1 = current_centers[cluster1_id]
-                    center2 = current_centers[cluster2_id]
-                    idx1 = center_to_idx[center1]
-                    idx2 = center_to_idx[center2]
-                    center_sim = center_sim_matrix[idx1][idx2]
-                    
-                    if center_sim >= merge_threshold:
-                        cluster_similarities.append({
-                            'cluster1': cluster1_id,
-                            'cluster2': cluster2_id,
-                            'similarity': center_sim
-                        })
-            
-            cluster_similarities.sort(key=lambda x: x['similarity'], reverse=True)
-            
-            merged_clusters = set()
-            new_clusters = {}
-            new_centers = {}
-            next_cluster_id = 0
-            
-            for sim_info in cluster_similarities:
-                cluster1_id = sim_info['cluster1']
-                cluster2_id = sim_info['cluster2']
-                
-                if cluster1_id not in merged_clusters and cluster2_id not in merged_clusters:
-
-                    if self._should_merge_clusters(
-                        current_clusters[cluster1_id], 
-                        current_clusters[cluster2_id],
-                        sim_info
-                    ):
-                        merged_nodes = current_clusters[cluster1_id] + current_clusters[cluster2_id]
-                        new_clusters[next_cluster_id] = merged_nodes
-                        
-                        new_center = self._compute_community_center(merged_nodes)
-                        new_centers[next_cluster_id] = new_center
-                        center_to_idx[new_center] = len(center_to_idx)
-                        
-                        merged_clusters.add(cluster1_id)
-                        merged_clusters.add(cluster2_id)
-                        next_cluster_id += 1
-                        changed = True
-            
-            for cluster_id, nodes in current_clusters.items():
-                if cluster_id not in merged_clusters:
-                    new_clusters[next_cluster_id] = nodes
-                    new_centers[next_cluster_id] = current_centers[cluster_id]
-                    next_cluster_id += 1
-            
-            if not changed:
+        for _ in range(max_iter):
+            if len(clusters) <= 1:
                 break
-            
-            current_clusters = new_clusters
-            current_centers = new_centers
-            
-            if len(current_clusters) == 1:
+            centers = [self._compute_community_center(cluster) for cluster in clusters]
+            similarities = self._compute_sim_matrix(centers)
+            candidates = [
+                (similarities[left, right], left, right)
+                for left in range(len(clusters))
+                for right in range(left + 1, len(clusters))
+                if similarities[left, right] >= threshold and len(clusters[left]) + len(clusters[right]) <= 100
+            ]
+            if not candidates:
                 break
-        
-        return current_clusters
-    
-    def _should_merge_clusters(self, cluster1_nodes, cluster2_nodes, sim_info):
-
-        if sim_info['similarity'] < 0.5:
-            return False
-        
-        merged_size = len(cluster1_nodes) + len(cluster2_nodes)
-        if merged_size > 100:
-            return False
-        
-        return True
+            merged = set()
+            next_clusters = []
+            for _, left, right in sorted(candidates, key=lambda item: item[0], reverse=True):
+                if left not in merged and right not in merged:
+                    next_clusters.append(clusters[left] + clusters[right])
+                    merged.update((left, right))
+            next_clusters.extend(cluster for index, cluster in enumerate(clusters) if index not in merged)
+            clusters = next_clusters
+        return clusters
 
     def _compute_community_center(self, community_nodes):
         """Compute community center using the top keyword as the center node"""
@@ -366,25 +278,16 @@ class FastTreeComm:
             }
             batch_data.append(comm_info)
         
-        prompt = f"""Generate names and summaries for the following {len(batch_data)} communities.
-        Communities data: {json.dumps(batch_data, ensure_ascii=False)}
-        
-        For each community, follow these guidelines:
-        1. **Naming Rules**:
-           - Reflect geographic, cultural, or member traits
-           - Avoid special characters; use hyphens if needed
-        
-        2. **Summary Requirements**:
-           - Less than 100 words, same language as center node
-           - Highlight key attributes
-        
-        3. **Output Format** - return a JSON array:
-        [
-            {{"id": "community_id", "name": "community_name", "summary": "10-word summary"}},
-            ...
-        ]
-        """
-        return prompt
+        data = json.dumps(batch_data, ensure_ascii=False, separators=(",", ":"))
+        max_words = self.config.tree_comm.summary_max_words if self.config else 99
+        return (
+            f"Generate names and summaries for the following {len(batch_data)} communities.\n"
+            f"Communities data: {data}\n\n"
+            "For each community, follow these guidelines:\n"
+            "1. Reflect geographic, cultural, or member traits in the name. Use hyphens if needed.\n"
+            f"2. Highlight key attributes in at most {max_words} words, in the language of the center node.\n"
+            "3. Return a JSON array of objects with id, name, and summary."
+        )
 
     def _call_llm_api_batch(self, content: str) -> List[Dict]:
         if not self.llm_client:
@@ -403,7 +306,7 @@ class FastTreeComm:
         for i in range(0, len(communities), batch_size):
             batch = communities[i:i+batch_size]
             
-            if self.llm_client:
+            if self.llm_client and (not self.config or self.config.tree_comm.enable_summary):
                 try:
                     batch_prompt = self._build_batch_prompt(batch)
                     llm_results = self._call_llm_api_batch(batch_prompt)
@@ -418,9 +321,13 @@ class FastTreeComm:
             for comm_id, members in batch:
                 try:
                     llm_info = llm_dict.get(str(comm_id), {})
-                    comm_name = llm_info.get("name", f"Community_{comm_id}")
-                    comm_summary = llm_info.get("summary", f"Community of {len(members)} members")
-                    
+                    name = llm_info.get("name")
+                    summary = llm_info.get("summary")
+                    max_words = self.config.tree_comm.summary_max_words if self.config else 99
+                    comm_name = (name.strip() if isinstance(name, str) else "") or f"Community_{comm_id}"
+                    comm_summary = (" ".join(summary.split()[:max_words]) if isinstance(summary, str) else "") or f"Community of {len(members)} members"
+                    edge_count = self.graph.subgraph(members).number_of_edges()
+
                     super_node_id = f"comm_{level}_{comm_id}"
                     member_names = [self.node_names[n] for n in members]
                     
@@ -431,6 +338,9 @@ class FastTreeComm:
                         properties={
                             "name": comm_name,
                             "description": comm_summary,
+                            "community_id": f"community_{comm_id + 1}",
+                            "node_count": str(len(members)),
+                            "edge_count": str(edge_count),
                             "members": member_names
                         }
                     )

@@ -1,22 +1,19 @@
 package com.youtu.graphrag.server.api
 
-import com.fasterxml.jackson.core.type.TypeReference
+import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.module.kotlin.registerKotlinModule
 import com.youtu.graphrag.shared.config.ConfigManager
 import com.youtu.graphrag.shared.constructor.KTBuilder
-import com.youtu.graphrag.shared.graph.GraphRelationship
+import com.youtu.graphrag.shared.io.pruneConstructionArtifacts
+import com.youtu.graphrag.shared.io.writeAtomically
 import io.github.oshai.kotlinlogging.KotlinLogging
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.jsonObject
 import java.nio.file.Path
 import kotlin.io.path.createDirectories
-import kotlin.io.path.deleteIfExists
 import kotlin.io.path.exists
-import kotlin.io.path.isDirectory
-import kotlin.io.path.listDirectoryEntries
-import kotlin.io.path.name
 
 class DatasetNotFoundException(
     message: String,
@@ -41,68 +38,65 @@ class GraphConstructionService(
     private val logsDir = resolveConfiguredPath(config.output.logsDir)
     private val cacheDir = resolveConfiguredPath(config.retrieval.cacheDir)
     private val schemasDir = rootDir.resolve("schemas")
+    private val buildLocks = Array(32) { Any() }
 
     private fun requireSafeDatasetName(datasetName: String): String {
-        require(Regex("^[A-Za-z0-9_-]+$").matches(datasetName)) {
+        require(Regex("""^[\p{L}\p{N}_-]+$""").matches(datasetName)) {
             "Invalid dataset name"
         }
         return datasetName
     }
 
-    fun constructGraph(datasetName: String): GraphConstructionResult {
+    fun constructGraph(datasetName: String): GraphConstructionResult =
+        buildGraph(datasetName, reconstruct = false)
+
+    fun reconstructGraph(datasetName: String): GraphConstructionResult =
+        buildGraph(datasetName, reconstruct = true)
+
+    private fun buildGraph(
+        datasetName: String,
+        reconstruct: Boolean,
+    ): GraphConstructionResult {
         val safeDatasetName = requireSafeDatasetName(datasetName)
-        clearCacheFiles(safeDatasetName)
+        val lock = buildLocks[Math.floorMod(safeDatasetName.hashCode(), buildLocks.size)]
+        return synchronized(lock) {
+            val corpusPath =
+                (if (reconstruct) resolveCorpusPathForReconstruct(safeDatasetName) else resolveCorpusPathWithDemoFallback(safeDatasetName))
+                    ?: throw DatasetNotFoundException("Dataset not found")
+            val schemaPath = resolveSchemaPath(safeDatasetName)
+            val builder =
+                KTBuilder(
+                    datasetName = safeDatasetName,
+                    schemaPath = schemaPath.toAbsolutePath().toString(),
+                    mode = config.construction.mode,
+                    config = config,
+                    rootDir = rootDir,
+                    evolveSchema = schemaPath.fileName.toString() == "$safeDatasetName.json",
+                )
 
-        val corpusPath =
-            resolveCorpusPathWithDemoFallback(safeDatasetName)
-                ?: throw DatasetNotFoundException("Dataset not found")
-        val schemaPath = resolveSchemaPath(safeDatasetName)
-
-        val builder =
-            KTBuilder(
-                datasetName = safeDatasetName,
-                schemaPath = schemaPath.toString(),
-                mode = config.construction.mode,
-                config = config,
-                rootDir = rootDir,
+            builder.buildKnowledgeGraph(corpusPath.toAbsolutePath().toString())
+            runCatching {
+                pruneConstructionArtifacts(
+                    dataset = safeDatasetName,
+                    graphFile = graphsDir.resolve("${safeDatasetName}_new.json"),
+                    chunkFile = chunksDir.resolve("$safeDatasetName.txt"),
+                    graphsDir = graphsDir,
+                    chunksDir = chunksDir,
+                    logsDir = logsDir,
+                    cache = cacheDir.resolve(safeDatasetName),
+                    uploadedDir = rootDir.resolve("data/uploaded"),
+                    configuredDatasets = config.datasets.keys,
+                    configuredGraphs = config.datasets.values.mapNotNull { dataset ->
+                        dataset.graphOutput.takeIf { it.isNotBlank() }?.let(::resolveConfiguredPath)
+                    }.toSet(),
+                )
+            }.onFailure { logger.warn(it) { "Failed to remove stale artifacts for '$safeDatasetName'" } }
+            GraphConstructionResult(
+                success = true,
+                message = if (reconstruct) "Dataset reconstructed successfully" else "Graph construction completed!",
+                graphData = loadGraphVisualization(safeDatasetName) ?: defaultGraphVisualization(),
             )
-
-        builder.buildKnowledgeGraph(corpusPath.toString())
-        val visualization = loadGraphVisualization(safeDatasetName) ?: defaultGraphVisualization()
-
-        return GraphConstructionResult(
-            success = true,
-            message = "Graph construction completed!",
-            graphData = visualization,
-        )
-    }
-
-    fun reconstructGraph(datasetName: String): GraphConstructionResult {
-        val safeDatasetName = requireSafeDatasetName(datasetName)
-        val corpusPath =
-            resolveCorpusPathForReconstruct(safeDatasetName)
-                ?: throw DatasetNotFoundException("Dataset not found")
-
-        clearCacheFiles(safeDatasetName)
-        val schemaPath = resolveSchemaPath(safeDatasetName)
-
-        val builder =
-            KTBuilder(
-                datasetName = safeDatasetName,
-                schemaPath = schemaPath.toString(),
-                mode = config.construction.mode,
-                config = config,
-                rootDir = rootDir,
-            )
-
-        builder.buildKnowledgeGraph(corpusPath.toString())
-        val visualization = loadGraphVisualization(safeDatasetName) ?: defaultGraphVisualization()
-
-        return GraphConstructionResult(
-            success = true,
-            message = "Dataset reconstructed successfully",
-            graphData = visualization,
-        )
+        }
     }
 
     fun loadGraphVisualization(datasetName: String): JsonObject? {
@@ -112,27 +106,19 @@ class GraphConstructionService(
             return null
         }
 
-        val relationships =
+        val payload =
             runCatching {
-                mapper.readValue(graphFile.toFile(), object : TypeReference<List<GraphRelationship>>() {})
+                val graph = mapper.readTree(graphFile.toFile())
+                when {
+                    graph.isArray -> buildRelationshipVisualization(graph)
+                    graph.isObject && graph.has("nodes") -> buildStandardVisualization(graph)
+                    else -> return EMPTY_GRAPH_VISUALIZATION
+                }
             }.getOrElse { error ->
                 logger.warn(error) { "Failed to parse graph file: $graphFile" }
-                emptyList()
+                return EMPTY_GRAPH_VISUALIZATION
             }
-
-        val payload = buildVisualization(relationships)
         return json.parseToJsonElement(mapper.writeValueAsString(payload)).jsonObject
-    }
-
-    fun clearCacheFiles(datasetName: String) {
-        val safeDatasetName = requireSafeDatasetName(datasetName)
-        deleteRecursivelyIfExists(cacheDir.resolve(safeDatasetName))
-        deleteRecursivelyIfExists(chunksDir.resolve("$safeDatasetName.txt"))
-        deleteRecursivelyIfExists(graphsDir.resolve("${safeDatasetName}_new.json"))
-
-        deleteDatasetPrefixEntries(logsDir, safeDatasetName)
-        deleteDatasetPrefixEntries(chunksDir, safeDatasetName)
-        deleteDatasetPrefixEntries(graphsDir, safeDatasetName)
     }
 
     private fun resolveCorpusPathWithDemoFallback(datasetName: String): Path? {
@@ -175,43 +161,95 @@ class GraphConstructionService(
         }
 
         schemasDir.createDirectories()
-        mapper.writerWithDefaultPrettyPrinter().writeValue(demoSchemaPath.toFile(), DEMO_SCHEMA)
+        writeAtomically(demoSchemaPath) { staged ->
+            mapper.writerWithDefaultPrettyPrinter().writeValue(staged.toFile(), DEMO_SCHEMA)
+        }
         return demoSchemaPath
     }
 
-    private fun buildVisualization(relationships: List<GraphRelationship>): Map<String, Any> {
-        val nodes = mutableListOf<Map<String, Any>>()
+    private fun buildRelationshipVisualization(graph: JsonNode): Map<String, Any> {
+        val nodes = linkedMapOf<String, Map<String, Any>>()
         val links = mutableListOf<Map<String, Any>>()
-        val categories = linkedSetOf<String>()
-        val nodeSeen = linkedSetOf<String>()
 
-        relationships.forEach { relationship ->
-            val startName =
-                relationship.startNode.properties["name"]
-                    ?.toString()
-                    .orEmpty()
-            val endName =
-                relationship.endNode.properties["name"]
-                    ?.toString()
-                    .orEmpty()
-
-            addNodeIfNeeded(nodeSeen, nodes, categories, relationship.startNode.label, startName)
-            addNodeIfNeeded(nodeSeen, nodes, categories, relationship.endNode.label, endName)
-
-            links.add(
-                mapOf(
-                    "source" to startName,
-                    "target" to endName,
-                    "name" to relationship.relation,
-                    "value" to 1,
-                ),
-            )
+        fun addNode(node: JsonNode): String {
+            val properties = node.path("properties")
+            val id = properties.path("name").asText("")
+            if (id.isNotEmpty()) {
+                nodes.getOrPut(id) {
+                    mapOf(
+                        "id" to id,
+                        "name" to displayName(id),
+                        "category" to properties.path("schema_type").asText(node.path("label").asText("entity")),
+                        "symbolSize" to 25,
+                        "properties" to properties,
+                    )
+                }
+            }
+            return id
         }
 
+        graph.filter { it.isObject }.forEach { relationship ->
+            val source = addNode(relationship.path("start_node"))
+            val target = addNode(relationship.path("end_node"))
+            if (source.isNotEmpty() && target.isNotEmpty()) {
+                links.add(
+                    mapOf(
+                        "source" to source,
+                        "target" to target,
+                        "name" to relationship.path("relation").asText("related_to"),
+                        "value" to 1,
+                    ),
+                )
+            }
+        }
+
+        return visualizationPayload(nodes.values.toList(), links)
+    }
+
+    private fun buildStandardVisualization(graph: JsonNode): Map<String, Any> {
+        val nodes =
+            graph.path("nodes").map { node ->
+                val id = node.path("id").asText("")
+                val attributes = node.get("attributes") ?: mapper.createArrayNode()
+                mapOf(
+                    "id" to id,
+                    "name" to displayName(node.path("name").asText(id)),
+                    "category" to node.path("type").asText("entity"),
+                    "value" to attributes.size(),
+                    "symbolSize" to (attributes.size() * 3 + 15).coerceIn(15, 40),
+                    "attributes" to attributes,
+                )
+            }
+        val links =
+            graph.path("edges").map { edge ->
+                mapOf(
+                    "source" to (edge.get("source") ?: ""),
+                    "target" to (edge.get("target") ?: ""),
+                    "name" to edge.path("relation").asText("related_to"),
+                    "value" to (edge.get("weight") ?: 1),
+                )
+            }
+        return visualizationPayload(nodes, links)
+    }
+
+    private fun displayName(name: String): String =
+        name.substring(0, name.offsetByCodePoints(0, minOf(30, name.codePointCount(0, name.length))))
+
+    private fun visualizationPayload(
+        nodes: List<Map<String, Any>>,
+        links: List<Map<String, Any>>,
+    ): Map<String, Any> {
+        val categories = nodes.map { it.getValue("category") }.distinct()
         return mapOf(
             "nodes" to nodes.take(500),
             "links" to links.take(1000),
-            "categories" to categories.map { category -> mapOf("name" to category) },
+            "categories" to
+                categories.mapIndexed { index, category ->
+                    mapOf(
+                        "name" to category,
+                        "itemStyle" to mapOf("color" to "hsl(${index * 360.0 / categories.size}, 70%, 60%)"),
+                    )
+                },
             "stats" to
                 mapOf(
                     "total_nodes" to nodes.size,
@@ -222,74 +260,12 @@ class GraphConstructionService(
         )
     }
 
-    private fun addNodeIfNeeded(
-        nodeSeen: MutableSet<String>,
-        nodes: MutableList<Map<String, Any>>,
-        categories: MutableSet<String>,
-        label: String,
-        name: String,
-    ) {
-        if (name.isBlank()) {
-            return
-        }
-        if (!nodeSeen.add(name)) {
-            return
-        }
-
-        categories.add(label)
-        nodes.add(
-            mapOf(
-                "id" to name,
-                "name" to name.take(30),
-                "category" to label,
-                "value" to 1,
-                "symbolSize" to
-                    when (label) {
-                        "entity" -> 30
-                        "attribute" -> 20
-                        "keyword" -> 22
-                        else -> 18
-                    },
-            ),
-        )
-    }
-
-    private fun deleteDatasetPrefixEntries(
-        directory: Path,
-        datasetName: String,
-    ) {
-        if (!directory.exists() || !directory.isDirectory()) {
-            return
-        }
-
-        val prefix = "${datasetName}_"
-        directory.listDirectoryEntries().forEach { entry ->
-            if (entry.name.startsWith(prefix)) {
-                deleteRecursivelyIfExists(entry)
-            }
-        }
-    }
-
-    private fun deleteRecursivelyIfExists(path: Path) {
-        if (!path.exists()) {
-            return
-        }
-
-        if (path.isDirectory()) {
-            path.listDirectoryEntries().forEach { child ->
-                deleteRecursivelyIfExists(child)
-            }
-        }
-
-        path.deleteIfExists()
-    }
-
     private fun resolveConfiguredPath(configuredPath: String): Path {
         val raw = Path.of(configuredPath)
         return if (raw.isAbsolute) raw else rootDir.resolve(raw)
     }
 
-    private fun defaultGraphVisualization(): JsonObject =
+    internal fun defaultGraphVisualization(): JsonObject =
         json.parseToJsonElement(mapper.writeValueAsString(DEFAULT_GRAPH_VISUALIZATION)).jsonObject
 
     companion object {
@@ -339,6 +315,9 @@ class GraphConstructionService(
                     ),
             )
 
+        private val EMPTY_GRAPH_VISUALIZATION =
+            Json.parseToJsonElement("""{"nodes":[],"links":[],"categories":[],"stats":{}}""").jsonObject
+
         private val DEFAULT_GRAPH_VISUALIZATION: Map<String, Any> =
             mapOf(
                 "nodes" to
@@ -369,8 +348,8 @@ class GraphConstructionService(
                     ),
                 "categories" to
                     listOf(
-                        mapOf("name" to "person"),
-                        mapOf("name" to "location"),
+                        mapOf("name" to "person", "itemStyle" to mapOf("color" to "#ff6b6b")),
+                        mapOf("name" to "location", "itemStyle" to mapOf("color" to "#4ecdc4")),
                     ),
                 "stats" to
                     mapOf(

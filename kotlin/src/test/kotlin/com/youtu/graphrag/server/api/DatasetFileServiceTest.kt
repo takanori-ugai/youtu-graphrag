@@ -50,6 +50,21 @@ class DatasetFileServiceTest {
     }
 
     @Test
+    fun `upload retains a source file named corpus json alongside the generated corpus`() {
+        val root = createRootDir()
+        val service = DatasetFileService(rootDir = root, clock = fixedClock())
+        val source = """[{"title":"Source","text":"Original evidence"}]"""
+        val result =
+            runBlocking {
+                service.uploadFiles(listOf(IncomingFile("corpus.json", source.encodeToByteArray())))
+            }
+
+        val dataset = root.resolve("data/uploaded/${result.datasetName}")
+        assertEquals(source, Files.readString(dataset.resolve("corpus_1.json")))
+        assertEquals("Original evidence", mapper.readTree(dataset.resolve("corpus.json").toFile())[0]["text"].asText())
+    }
+
+    @Test
     fun `upload files parses document formats when parser returns text`() {
         val root = createRootDir()
         val parser =

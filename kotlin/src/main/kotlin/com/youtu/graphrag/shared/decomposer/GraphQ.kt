@@ -24,7 +24,7 @@ class GraphQ(
         val prompt = promptFormat(schema, normalizedQuestion)
         val llmResponse = llmClient.complete(prompt)
         val parsed = parseDecomposition(llmResponse)
-        val subQuestions = parsed?.first?.ifEmpty { null } ?: buildSubQuestions(normalizedQuestion)
+        val subQuestions = parsed?.first ?: listOf(mapOf("sub-question" to normalizedQuestion))
         val involvedTypes = parsed?.second ?: emptyInvolvedTypes()
 
         return mapOf(
@@ -53,37 +53,18 @@ class GraphQ(
         schema: String,
         question: String,
     ): String {
-        val promptCandidates = decompositionPromptCandidates()
-        promptCandidates.forEach { promptType ->
-            val template = config.prompts["decomposition"]?.get(promptType) ?: return@forEach
-            val rendered =
-                runCatching {
-                    config.getPromptFormatted(
-                        category = "decomposition",
-                        promptType = promptType,
-                        variables =
-                            mapOf(
-                                "ontology" to schema,
-                                "question" to question,
-                            ),
-                    )
-                }.getOrElse {
-                    template
-                        .replace("{ontology}", schema)
-                        .replace("{question}", question)
-                }
-            return rendered
-        }
-
-        val fallbackPromptType =
-            if (promptCandidates.any { candidate -> candidate == "anony_chs" || candidate == "novel" }) {
-                "novel"
-            } else {
-                "general"
+        val chineseNovel = datasetName.equals("anony_chs", ignoreCase = true)
+        val candidates = if (chineseNovel) listOf("anony_chs", "novel", "general") else listOf("general")
+        val templates = config.prompts["decomposition"].orEmpty()
+        val template = candidates.firstNotNullOfOrNull(templates::get) ?: inlineFallbackPrompt(if (chineseNovel) "novel" else "general")
+        return Regex("""\{\{|}}|\{(ontology|question)}""").replace(template) { match ->
+            when (match.value) {
+                "{{" -> "{"
+                "}}" -> "}"
+                "{ontology}" -> schema
+                else -> question
             }
-        return inlineFallbackPrompt(fallbackPromptType)
-            .replace("{ontology}", schema)
-            .replace("{question}", question)
+        }
     }
 
     private fun inlineFallbackPrompt(promptType: String): String =
@@ -110,17 +91,6 @@ class GraphQ(
             {ontology}
             Question: {question}
             """.trimIndent()
-        }
-
-    private fun decompositionPromptCandidates(): List<String> =
-        when (datasetName.lowercase()) {
-            "anony_chs" -> listOf("anony_chs", "novel", "general")
-
-            "novel",
-            "novel_chs",
-            -> listOf("novel", "anony_chs", "general")
-
-            else -> listOf("general")
         }
 
     private fun parseDecomposition(response: String): Pair<List<Map<String, String>>, Map<String, List<String>>>? {
@@ -164,8 +134,7 @@ class GraphQ(
             val text =
                 when (item) {
                     is Map<*, *> -> {
-                        item["sub-question"]?.toString()
-                            ?: item["sub_question"]?.toString()
+                        (item["sub-question"] ?: item["sub_question"]) as? String
                     }
 
                     is String -> {
@@ -201,7 +170,7 @@ class GraphQ(
         when (value) {
             is List<*> -> {
                 value
-                    .mapNotNull { it?.toString()?.trim() }
+                    .filterIsInstance<String>().map { it.trim() }
                     .filter { it.isNotBlank() }
             }
 
@@ -220,34 +189,4 @@ class GraphQ(
             "relations" to emptyList(),
             "attributes" to emptyList(),
         )
-
-    private fun buildSubQuestions(question: String): List<Map<String, String>> {
-        if (question.isBlank()) {
-            return listOf(mapOf("sub-question" to question))
-        }
-
-        val splitCandidates =
-            question
-                .split(Regex("\\s+and\\s+", RegexOption.IGNORE_CASE))
-                .map { candidate -> candidate.trim() }
-                .filter { candidate -> candidate.isNotBlank() }
-
-        val shouldSplit =
-            splitCandidates.size in 2..3 &&
-                splitCandidates.all { candidate -> candidate.length >= 8 }
-
-        if (!shouldSplit) {
-            return listOf(mapOf("sub-question" to question))
-        }
-
-        return splitCandidates.map { candidate ->
-            val normalized =
-                if (candidate.endsWith("?")) {
-                    candidate
-                } else {
-                    "$candidate?"
-                }
-            mapOf("sub-question" to normalized)
-        }
-    }
 }
