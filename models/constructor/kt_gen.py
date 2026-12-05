@@ -1,11 +1,13 @@
+import base64
+import hashlib
 import json
 import os
 import threading
+import tempfile
 import time
 from concurrent import futures
 from typing import Any, Dict, List, Tuple
 
-import nanoid
 import networkx as nx
 import tiktoken
 import json_repair
@@ -15,13 +17,15 @@ from utils import call_llm_api, graph_processor, tree_comm
 from utils.logger import logger
 
 class KTBuilder:
-    def __init__(self, dataset_name, schema_path=None, mode=None, config=None):
+    def __init__(self, dataset_name, schema_path=None, mode=None, config=None, evolve_schema=True):
         if config is None:
             config = get_config()
         
         self.config = config
         self.dataset_name = dataset_name
-        self.schema = self.load_schema(schema_path or config.get_dataset_config(dataset_name).schema_path)
+        self.schema_path = schema_path or config.get_dataset_config(dataset_name).schema_path
+        self.schema = self.load_schema(self.schema_path)
+        self.evolve_schema = evolve_schema
         self.graph = nx.MultiDiGraph()
         self.node_counter = 0
         self.datasets_no_chunk = config.construction.datasets_no_chunk
@@ -91,33 +95,33 @@ class KTBuilder:
             chunks.append(decoded_chunk)
         return chunks
 
-    def chunk_text(self, text) -> Tuple[List[str], Dict[str, str]]:
-        if self.dataset_name in self.datasets_no_chunk:
-            chunks = [f"{text.get('title', '')} {text.get('text', '')}".strip() 
-                     if isinstance(text, dict) else str(text)]
+    def chunk_text(self, text, document_index=0) -> Tuple[List[str], Dict[str, str]]:
+        if isinstance(text, dict):
+            title = text.get("title")
+            body = text.get("text")
+            raw_text = f"{title if isinstance(title, str) else ''} {body if isinstance(body, str) else ''}".strip()
+        elif isinstance(text, str):
+            raw_text = text
         else:
-            # Use configured chunk size and overlap
-            raw_text = str(text)
-            if isinstance(text, dict):
-                raw_text = f"{text.get('title', '')} {text.get('text', '')}".strip()
-            
-            chunk_size = getattr(self.config.construction, 'chunk_size', 1000)
-            overlap = getattr(self.config.construction, 'overlap', 200)
-            min_tail_tokens = getattr(self.config.construction, 'min_tail_tokens', 100)
-            chunks = self._split_text_with_overlap(raw_text, chunk_size, overlap, min_tail_tokens)
+            raw_text = ""
+        if not raw_text.strip():
+            return [], {}
 
-        chunk2id = {}
-        for chunk in chunks:
-            try:
-                chunk_id = nanoid.generate(size=8)
-                chunk2id[chunk_id] = chunk
-            except Exception as e:
-                logger.warning(f"Failed to generate chunk id with nanoid: {type(e).__name__}: {e}")
-
-        with self.lock:
-            self.all_chunks.update(chunk2id)
-
-        return chunks, chunk2id
+        if self.dataset_name in self.datasets_no_chunk:
+            chunks = [raw_text]
+        else:
+            chunks = self._split_text_with_overlap(
+                raw_text,
+                getattr(self.config.construction, "chunk_size", 1000),
+                getattr(self.config.construction, "overlap", 200),
+                getattr(self.config.construction, "min_tail_tokens", 100),
+            )
+        chunk_to_text = {}
+        for index, chunk in enumerate(chunks):
+            digest = hashlib.sha256(f"{self.dataset_name}|{document_index}|{index}|{chunk}".encode("utf-8")).digest()
+            chunk_id = base64.urlsafe_b64encode(digest).decode("ascii")[:8]
+            chunk_to_text[chunk_id] = chunk
+        return chunks, chunk_to_text
 
     def _clean_text(self, text: str) -> str:
         if not text:
@@ -151,7 +155,7 @@ class KTBuilder:
         
         with open(chunk_file, "w", encoding="utf-8") as f:
             for chunk_id, chunk_text in all_data.items():
-                escaped = chunk_text.replace('\n', '\\n').replace('\t', '\\t')
+                escaped = chunk_text.replace('\r', '\\r').replace('\n', '\\n').replace('\t', '\\t')
                 f.write(f"id: {chunk_id}\tChunk: {escaped}\n")
         
         logger.info(f"Chunk data saved to {chunk_file} ({len(all_data)} chunks)")
@@ -192,7 +196,9 @@ class KTBuilder:
             return None
             
         try:
-            self.token_len += self.token_cal(prompt + llm_response)
+            token_count = self.token_cal(prompt + llm_response)
+            with self.lock:
+                self.token_len += token_count
             return json_repair.loads(llm_response)
         except Exception as e:
             llm_response_str = str(llm_response) if llm_response is not None else "None"
@@ -287,33 +293,36 @@ class KTBuilder:
         
         return nodes_to_add, edges_to_add
 
+    def _extract_chunk(self, chunk):
+        try:
+            prompt = self._get_construction_prompt(chunk)
+            parsed = self._validate_and_parse_llm_response(prompt, self.extract_with_llm(prompt))
+            return parsed if isinstance(parsed, dict) else {}
+        except Exception as error:
+            logger.warning(f"LLM extraction failed for a chunk in {self.dataset_name}: {error}")
+            return {}
+
     def process_level1_level2(self, chunk: str, id: int):
-        """Process attributes (level 1) and triples (level 2) with optimized structure."""
-        prompt = self._get_construction_prompt(chunk)
-        llm_response = self.extract_with_llm(prompt)
-        
-        # Validate and parse response
-        parsed_response = self._validate_and_parse_llm_response(prompt, llm_response)
-        if not parsed_response:
+        self._apply_extraction(self._extract_chunk(chunk), id, agent=False)
+
+    def _apply_extraction(self, parsed, chunk_id, agent):
+        if not parsed:
             return
-        
-        extracted_attr = parsed_response.get("attributes", {})
-        extracted_triples = parsed_response.get("triples", [])
-        entity_types = parsed_response.get("entity_types", {})
-        
-        # Process attributes and triples
-        attr_nodes, attr_edges = self._process_attributes(extracted_attr, id, entity_types)
-        triple_nodes, triple_edges = self._process_triples(extracted_triples, id, entity_types)
-        
-        all_nodes = attr_nodes + triple_nodes
-        all_edges = attr_edges + triple_edges
-        
-        with self.lock:
-            for node_id, node_data in all_nodes:
-                self.graph.add_node(node_id, **node_data)
-            
-            for u, v, relation in all_edges:
-                self.graph.add_edge(u, v, relation=relation)
+        attributes = parsed.get("attributes") or {}
+        triples = parsed.get("triples") or []
+        entity_types = parsed.get("entity_types") or {}
+        if agent:
+            if self.evolve_schema and parsed.get("new_schema_types"):
+                self._update_schema_with_new_types(parsed["new_schema_types"])
+            self._process_attributes_agent(attributes, chunk_id, entity_types)
+            self._process_triples_agent(triples, chunk_id, entity_types)
+        else:
+            attr_nodes, attr_edges = self._process_attributes(attributes, chunk_id, entity_types)
+            triple_nodes, triple_edges = self._process_triples(triples, chunk_id, entity_types)
+            for node_id, data in attr_nodes + triple_nodes:
+                self.graph.add_node(node_id, **data)
+            for source, target, relation in attr_edges + triple_edges:
+                self.graph.add_edge(source, target, relation=relation)
 
     def _find_or_create_entity_direct(self, entity_name: str, chunk_id: int, entity_type: str = None) -> str:
         """Find existing entity or create a new one directly in graph (for agent mode)."""
@@ -382,88 +391,43 @@ class KTBuilder:
             self.graph.add_edge(subj_node_id, obj_node_id, relation=pred)
 
     def process_level1_level2_agent(self, chunk: str, id: int):
-        """Process attributes (level 1) and triples (level 2) with agent mechanism for schema evolution.
-        
-        This method enables dynamic schema evolution by allowing the LLM to suggest new entity types,
-        relation types, and attribute types that can be added to the existing schema.
-        """
-        prompt = self._get_construction_prompt(chunk)
-        llm_response = self.extract_with_llm(prompt)
-        
-        # Validate and parse response (reuse helper method)
-        parsed_response = self._validate_and_parse_llm_response(prompt, llm_response)
-        if not parsed_response:
-            return
-
-        # Handle schema evolution
-        new_schema_types = parsed_response.get("new_schema_types", {})
-        if new_schema_types:
-            self._update_schema_with_new_types(new_schema_types)
-        
-        extracted_attr = parsed_response.get("attributes", {})
-        extracted_triples = parsed_response.get("triples", [])
-        entity_types = parsed_response.get("entity_types", {})
-        
-        with self.lock:
-            self._process_attributes_agent(extracted_attr, id, entity_types)
-            self._process_triples_agent(extracted_triples, id, entity_types)
+        self._apply_extraction(self._extract_chunk(chunk), id, agent=True)
 
     def _update_schema_with_new_types(self, new_schema_types: Dict[str, List[str]]):
-        """Update the schema file with new types discovered by the agent.
-        
-        This method processes schema evolution suggestions from the LLM and updates
-        the corresponding schema file with new node types, relations, and attributes.
-        Only adds types that don't already exist in the current schema.
-        
-        Args:
-            new_schema_types: Dictionary containing 'nodes', 'relations', and 'attributes' lists
-        """
+        if not isinstance(new_schema_types, dict):
+            return
         try:
-            schema_paths = {
-                "hotpot": "schemas/hotpot.json",
-                "2wiki": "schemas/2wiki.json", 
-                "musique": "schemas/musique.json",
-                "novel": "schemas/novels_chs.json",
-                "graphrag-bench": "schemas/graphrag-bench.json"
-            }
-            
-            schema_path = schema_paths.get(self.dataset_name)
-            if not schema_path:
-                return
-                
-            with open(schema_path, 'r', encoding='utf-8') as f:
-                current_schema = json.load(f)
-            
+            current = self.load_schema(self.schema_path)
             updated = False
-            
-            if "nodes" in new_schema_types:
-                for new_node in new_schema_types["nodes"]:
-                    if new_node not in current_schema.get("Nodes", []):
-                        current_schema.setdefault("Nodes", []).append(new_node)
+            proposals = {key.lower(): values for key, values in new_schema_types.items()}
+            for key in ("Nodes", "Relations", "Attributes"):
+                additions = proposals.get(key.lower(), [])
+                if isinstance(additions, str):
+                    additions = [additions]
+                if not isinstance(additions, list):
+                    continue
+                target = key.lower() if key not in current and key.lower() in current else key
+                existing = current.get(target)
+                existing = list(existing) if isinstance(existing, list) else []
+                for candidate in additions:
+                    if isinstance(candidate, str) and candidate.strip() and candidate.strip() not in existing:
+                        existing.append(candidate.strip())
+                        current[target] = existing
                         updated = True
-            
-            if "relations" in new_schema_types:
-                for new_relation in new_schema_types["relations"]:
-                    if new_relation not in current_schema.get("Relations", []):
-                        current_schema.setdefault("Relations", []).append(new_relation)
-                        updated = True
-
-            if "attributes" in new_schema_types:
-                for new_attribute in new_schema_types["attributes"]:
-                    if new_attribute not in current_schema.get("Attributes", []):
-                        current_schema.setdefault("Attributes", []).append(new_attribute)
-                        updated = True
-            
-            # Save updated schema back to file
             if updated:
-                with open(schema_path, 'w', encoding='utf-8') as f:
-                    json.dump(current_schema, f, ensure_ascii=False, indent=2)
-                
-                # Update the in-memory schema
-                self.schema = current_schema
-                
-        except Exception as e:
-            logger.error(f"Failed to update schema for dataset '{self.dataset_name}': {type(e).__name__}: {e}")
+                directory = os.path.dirname(self.schema_path) or "."
+                os.makedirs(directory, exist_ok=True)
+                with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory, delete=False) as staged:
+                    try:
+                        json.dump(current, staged, ensure_ascii=False, indent=2)
+                        staged.close()
+                        os.replace(staged.name, self.schema_path)
+                    finally:
+                        if os.path.exists(staged.name):
+                            os.unlink(staged.name)
+                self.schema = current
+        except Exception as error:
+            logger.error(f"Failed to update schema for dataset {self.dataset_name}: {error}")
 
     def process_level4(self):
         """Process communities using Tree-Comm algorithm"""
@@ -473,8 +437,14 @@ class KTBuilder:
             self.graph, 
             embedding_model=self.config.tree_comm.embedding_model,
             struct_weight=self.config.tree_comm.struct_weight,
+            config=self.config,
         )
-        comm_to_nodes = _tree_comm.detect_communities(level2_nodes)
+        comm_to_nodes = _tree_comm.detect_communities(
+            level2_nodes,
+            max_iter=self.config.tree_comm.max_iterations,
+            merge_threshold=self.config.tree_comm.merge_threshold,
+            max_total_communities=self.config.tree_comm.max_total_communities,
+        )
 
         # create super nodes (level 4 communities)
         _tree_comm.create_super_nodes_with_keywords(comm_to_nodes, level=4)
@@ -497,87 +467,36 @@ class KTBuilder:
                     if kw_name in comm_name or comm_name in kw_name:
                         self.graph.add_edge(kw, comm, relation="describes")
 
-    def process_document(self, doc: Dict[str, Any]) -> List[Dict[str, Any]]:
-        """Process a single document and return its results."""
-        try:
-            if not doc:
-                raise ValueError("Document is empty or None")
-            
-            chunks, chunk2id = self.chunk_text(doc)
-            
-            if not chunks or not chunk2id:
-                raise ValueError(f"No valid chunks generated from document. Chunks: {len(chunks)}, Chunk2ID: {len(chunk2id)}")
-            
-            for chunk in chunks:
-                try:
-                    id = next(key for key, value in chunk2id.items() if value == chunk)
-                except StopIteration:
-                    id = nanoid.generate(size=8)
-                    chunk2id[id] = chunk
-                
-                # Route to appropriate processing method based on mode
-                if self.mode == "agent":
-                    # Agent mode: includes schema evolution capabilities
-                    self.process_level1_level2_agent(chunk, id)
-                else:
-                    # NoAgent mode: standard processing without schema evolution
-                    self.process_level1_level2(chunk, id)
-                
-        except Exception as e:
-            error_msg = f"Error processing document: {type(e).__name__}: {str(e)}"
-            raise Exception(error_msg) from e
+    def process_document(self, doc: Dict[str, Any], document_index=0) -> None:
+        _, chunks = self.chunk_text(doc, document_index)
+        self.all_chunks.update(chunks)
+        for chunk_id, chunk in chunks.items():
+            self._apply_extraction(self._extract_chunk(chunk), chunk_id, self.mode == "agent")
 
     def process_all_documents(self, documents: List[Dict[str, Any]]) -> None:
-        """Process all documents with high concurrency and pass results to process_level4."""
+        """Apply extraction results in corpus order so entity provenance is stable."""
+        if not isinstance(documents, list):
+            documents = [documents] if isinstance(documents, (dict, str)) else []
+        workers = min(len(documents), self.config.construction.max_workers, (os.cpu_count() or 1) + 4)
 
-        max_workers = min(self.config.construction.max_workers, (os.cpu_count() or 1) + 4)
-        start_construct = time.time()
-        total_docs = len(documents)
-        
-        logger.info(f"Starting processing {total_docs} documents with {max_workers} workers...")
+        # Schema evolution changes the next extraction prompt, so apply each result before that prompt is built.
+        if workers <= 1 or (self.mode == "agent" and self.evolve_schema):
+            for index, document in enumerate(documents):
+                self.process_document(document, index)
+        else:
+            def extract_document(indexed_document):
+                index, document = indexed_document
+                _, chunks = self.chunk_text(document, index)
+                return [(chunk_id, chunk, self._extract_chunk(chunk)) for chunk_id, chunk in chunks.items()]
 
-        all_futures = []
-        processed_count = 0
-        failed_count = 0
-        
-        try:
-            with futures.ThreadPoolExecutor(max_workers=max_workers) as executor:
-                # Submit all documents for processing and store futures
-                all_futures = [executor.submit(self.process_document, doc) for doc in documents]
+            with futures.ThreadPoolExecutor(max_workers=workers) as executor:
+                for result in executor.map(extract_document, enumerate(documents)):
+                    for chunk_id, chunk, extracted in result:
+                        self.all_chunks[chunk_id] = chunk
+                        self._apply_extraction(extracted, chunk_id, self.mode == "agent")
 
-                for i, future in enumerate(futures.as_completed(all_futures)):
-                    try:
-                        future.result()
-                        processed_count += 1
-                        
-                        if processed_count % 5 == 0 or processed_count == total_docs:
-                            elapsed_time = time.time() - start_construct
-                            avg_time_per_doc = elapsed_time / processed_count if processed_count > 0 else 0
-                            remaining_docs = total_docs - processed_count
-                            estimated_remaining_time = remaining_docs * avg_time_per_doc
-                            
-                            logger.info(f"Progress: {processed_count}/{total_docs} documents processed "
-                                  f"({processed_count/total_docs*100:.1f}%) "
-                                  f"[{failed_count} failed] "
-                                  f"ETA: {estimated_remaining_time/60:.1f} minutes")
-                        
-                    except Exception as e:
-                        failed_count += 1
-
-        except Exception as e:
-            return
-
-        end_construct = time.time()
-        logger.info(f"Construction Time: {end_construct - start_construct}s")
-        logger.info(f"Successfully processed: {processed_count}/{total_docs} documents")
-        logger.info(f"Failed: {failed_count} documents")
-        
-        logger.info(f"🚀🚀🚀🚀 {'Processing Level 3 and 4':^20} 🚀🚀🚀🚀")
-        logger.info(f"{'➖' * 20}")
         self.triple_deduplicate()
         self.process_level4()
-
-       
 
     def triple_deduplicate(self):
         """deduplicate triples in lv1 and lv2"""
@@ -624,6 +543,12 @@ class KTBuilder:
         logger.info(f"========{'Start Building':^20}========")
         logger.info(f"{'➖' * 30}")
         
+        self.graph = nx.MultiDiGraph()
+        self.node_counter = 0
+        self.token_len = 0
+        self.all_chunks = {}
+        self.schema = self.load_schema(self.schema_path)
+
         with open(corpus, 'r', encoding='utf-8') as f:
             documents = json_repair.load(f)
         

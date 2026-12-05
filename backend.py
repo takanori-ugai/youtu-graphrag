@@ -456,7 +456,8 @@ async def construct_graph(request: GraphConstructionRequest, client_id: str = "d
             dataset_name,
             schema_path,
             mode=config.construction.mode,
-            config=config
+            config=config,
+            evolve_schema=os.path.basename(schema_path) == f"{dataset_name}.json",
         )
         
         await send_progress_update(client_id, "construction", 20, "Starting entity-relation extraction...")
@@ -1205,7 +1206,8 @@ async def reconstruct_dataset(dataset_name: str, client_id: str = "default"):
             dataset_name,
             schema_path,
             mode=config.construction.mode,
-            config=config
+            config=config,
+            evolve_schema=os.path.basename(schema_path) == f"{dataset_name}.json",
         )
         
         await send_progress_update(client_id, "reconstruction", 50, "Rebuilding knowledge graph...")

@@ -29,28 +29,14 @@ class GraphQTest {
     }
 
     @Test
-    fun `decompose splits conjunction question into multiple subquestions`() {
+    fun `decompose preserves the original compound question when no valid decomposition is returned`() {
         val config = ConfigManager("config/base_config.json")
         val graphQ = GraphQ(datasetName = "demo", config = config, llmClient = emptyLlmClient())
+        val question = "Who leads Project Alpha and where is Project Alpha based?"
 
-        val result =
-            graphQ.decompose(
-                "Who leads Project Alpha and where is Project Alpha based?",
-                "schemas/demo.json",
-            )
-        val subQuestions =
-            (result["sub_questions"] as? List<*>)
-                ?: error("Expected 'sub_questions' list in decompose result")
+        val result = graphQ.decompose(question, "schemas/demo.json")
 
-        assertEquals(2, subQuestions.size)
-        val first =
-            (subQuestions[0] as? Map<*, *>)
-                ?: error("Expected first sub-question map")
-        val second =
-            (subQuestions[1] as? Map<*, *>)
-                ?: error("Expected second sub-question map")
-        assertTrue((first["sub-question"] as String).endsWith("?"))
-        assertTrue((second["sub-question"] as String).endsWith("?"))
+        assertEquals(listOf(mapOf("sub-question" to question)), result["sub_questions"])
     }
 
     @Test

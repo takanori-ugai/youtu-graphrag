@@ -1,0 +1,56 @@
+package com.youtu.graphrag.shared.io
+
+import java.nio.file.Files
+import java.nio.file.LinkOption
+import java.nio.file.Path
+import kotlin.io.path.exists
+import kotlin.io.path.isDirectory
+import kotlin.io.path.listDirectoryEntries
+import kotlin.io.path.name
+
+internal fun pruneConstructionArtifacts(
+    dataset: String,
+    graphFile: Path,
+    chunkFile: Path,
+    graphsDir: Path,
+    chunksDir: Path,
+    logsDir: Path,
+    cache: Path,
+    uploadedDir: Path,
+    configuredDatasets: Set<String>,
+    configuredGraphs: Set<Path>,
+) {
+    val prefix = "${dataset}_"
+    val datasetNames =
+        (configuredDatasets + graphsDir.entries().mapNotNull {
+            it.name.takeIf { name -> name.endsWith("_new.json") }?.removeSuffix("_new.json")
+        } + uploadedDir.entries().filter { it.resolve("corpus.json").exists() }.map { it.name }) - dataset
+    fun isOtherDataset(name: String): Boolean =
+        datasetNames.any { other -> name == "$other.txt" || name.startsWith("${other}_") }
+
+    val preserved = (configuredGraphs + graphFile + chunkFile).map { it.toAbsolutePath().normalize() }.toSet()
+    withArtifactLock(cache) { deleteArtifactTree(cache) }
+    for (entry in logsDir.entries()) {
+        if (entry.name.startsWith(prefix) && entry.name.endsWith(".log") && !isOtherDataset(entry.name)) {
+            deleteArtifactTree(entry)
+        }
+    }
+    for (entry in chunksDir.entries() + graphsDir.entries()) {
+        if (entry.name.startsWith(prefix) &&
+            !entry.name.endsWith("_new.json") &&
+            !isOtherDataset(entry.name) &&
+            entry.toAbsolutePath().normalize() !in preserved
+        ) {
+            deleteArtifactTree(entry)
+        }
+    }
+}
+
+private fun Path.entries(): List<Path> = if (isDirectory()) listDirectoryEntries() else emptyList()
+
+private fun deleteArtifactTree(path: Path) {
+    if (!Files.exists(path, LinkOption.NOFOLLOW_LINKS)) return
+    Files.walk(path).use { paths ->
+        paths.sorted(Comparator.reverseOrder()).forEach { Files.deleteIfExists(it) }
+    }
+}

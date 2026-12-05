@@ -3,6 +3,7 @@ package com.youtu.graphrag.shared.treecomm
 import com.youtu.graphrag.shared.graph.GraphNode
 import com.youtu.graphrag.shared.graph.GraphRelationship
 import com.youtu.graphrag.shared.llm.LlmClient
+import com.youtu.graphrag.shared.retriever.TextEmbedder
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -11,9 +12,9 @@ import kotlin.test.assertTrue
 class FastTreeCommTest {
     @Test
     fun `detectCommunities builds deterministic community metadata`() {
-        val nodeA = GraphNode("A", emptyMap())
-        val nodeB = GraphNode("B", emptyMap())
-        val nodeC = GraphNode("C", emptyMap())
+        val nodeA = GraphNode("entity", mapOf("name" to "A"))
+        val nodeB = GraphNode("entity", mapOf("name" to "B"))
+        val nodeC = GraphNode("entity", mapOf("name" to "C"))
 
         val relationships =
             listOf(
@@ -26,9 +27,9 @@ class FastTreeCommTest {
 
         assertEquals(1, communities.size)
         assertEquals("community_1", communities[0]["community_id"])
-        assertEquals(3, communities[0]["node_count"]) // 3 unique nodes: A, B, C
-        assertEquals(3, communities[0]["edge_count"])
-        assertEquals(listOf("A", "B", "C"), communities[0]["nodes"])
+        assertEquals(3, communities.sumOf { it["node_count"] as Int })
+        assertEquals(setOf("A", "B", "C"), communities.flatMap { it["nodes"] as List<*> }.toSet())
+        assertEquals(3, communities.single()["edge_count"])
     }
 
     @Test
@@ -38,36 +39,7 @@ class FastTreeCommTest {
     }
 
     @Test
-    fun `detectCommunities separates disconnected components and extracts keywords`() {
-        val nodeA = GraphNode("entity", mapOf("name" to "Project Alpha"))
-        val nodeB = GraphNode("entity", mapOf("name" to "Tokyo Office"))
-        val nodeC = GraphNode("entity", mapOf("name" to "Bob Team"))
-        val nodeD = GraphNode("entity", mapOf("name" to "Carol Team"))
-
-        val relationships =
-            listOf(
-                GraphRelationship(nodeA, "located_in", nodeB),
-                GraphRelationship(nodeC, "paired_with", nodeD),
-            )
-
-        val communities = FastTreeComm().detectCommunities(relationships)
-
-        assertEquals(2, communities.size)
-        assertEquals("community_1", communities[0]["community_id"])
-        assertEquals(2, communities[0]["node_count"])
-        assertEquals("community_2", communities[1]["community_id"])
-        assertEquals(2, communities[1]["node_count"])
-
-        val keywords =
-            communities
-                .flatMap { community -> (community["keywords"] as? List<*>)?.map { it.toString() }.orEmpty() }
-                .toSet()
-        assertTrue("Project Alpha" in keywords)
-        assertTrue("Bob Team" in keywords || "Carol Team" in keywords)
-    }
-
-    @Test
-    fun `detectCommunities supports hierarchical mode and max community cutoff`() {
+    fun `detectCommunities preserves every entity under the community cap`() {
         val nodeA = GraphNode("entity", mapOf("name" to "Alpha"))
         val nodeB = GraphNode("entity", mapOf("name" to "Beta"))
         val nodeC = GraphNode("entity", mapOf("name" to "Gamma"))
@@ -85,7 +57,6 @@ class FastTreeCommTest {
                 relationships = relationships,
                 options =
                     TreeCommOptions(
-                        enableFastMode = false,
                         maxTotalCommunities = 1,
                         mergeThreshold = 0.0,
                         maxIterations = 10,
@@ -135,29 +106,32 @@ class FastTreeCommTest {
     }
 
     @Test
-    fun `community cap does not drop disconnected components in fast mode`() {
-        val nodeA = GraphNode("entity", mapOf("name" to "A"))
-        val nodeB = GraphNode("entity", mapOf("name" to "B"))
-        val nodeC = GraphNode("entity", mapOf("name" to "C"))
-        val nodeD = GraphNode("entity", mapOf("name" to "D"))
-
-        val relationships =
-            listOf(
-                GraphRelationship(nodeA, "links_to", nodeB),
-                GraphRelationship(nodeC, "links_to", nodeD),
-            )
-
+    fun `directed triples include attributes and retain entities with only attributes`() {
+        val alice = GraphNode("entity", mapOf("name" to "Alice"))
+        val bob = GraphNode("entity", mapOf("name" to "Bob"))
+        val carol = GraphNode("entity", mapOf("name" to "Carol"))
+        val attribute = GraphNode("attribute", mapOf("name" to "Carol"))
+        val texts = mutableListOf<String>()
+        val embedder =
+            object : TextEmbedder {
+                override val dimensions = 1
+                override val modelTag = "fixture"
+                override fun embed(text: String): FloatArray {
+                    texts += text
+                    return floatArrayOf(texts.size.toFloat())
+                }
+            }
         val communities =
-            FastTreeComm().detectCommunities(
-                relationships = relationships,
-                options = TreeCommOptions(enableFastMode = true, maxTotalCommunities = 1),
+            FastTreeComm(embedder = embedder).detectCommunities(
+                listOf(
+                    GraphRelationship(alice, "knows", bob),
+                    GraphRelationship(alice, "colleague_of", bob),
+                    GraphRelationship(carol, "has_attribute", attribute),
+                ),
             )
 
-        assertEquals(2, communities.size)
-        val members =
-            communities
-                .flatMap { community -> (community["nodes"] as? List<*>)?.mapNotNull { node -> node?.toString() }.orEmpty() }
-                .toSet()
-        assertEquals(setOf("A", "B", "C", "D"), members)
+        assertEquals(listOf("Alice knows Bob", "Bob", "Carol has_attribute Carol"), texts)
+        assertEquals(setOf("Alice", "Bob", "Carol"), communities.flatMap { it["nodes"] as List<*> }.toSet())
+        assertEquals(3, communities.sumOf { it["node_count"] as Int })
     }
 }

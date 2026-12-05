@@ -597,7 +597,7 @@ class KTRetriever:
         question_embed = self._get_query_embedding(question)
         query_time = time.time() - start_time
         
-        if involved_types and any(involved_types.get(k, []) for k in ['nodes', 'relations', 'attributes']):
+        if involved_types and involved_types.get('nodes'):
             # Use type-based filtering path
             type_start = time.time()
             type_filtered_results = self._type_based_retrieval(question_embed, question, involved_types)
@@ -654,8 +654,11 @@ class KTRetriever:
                 "chunk_ids": list(chunk_ids)
             }
         else:
-            result = self._node_relation_retrieval(question_embed, question)
-        
+            path1_results = self._node_relation_retrieval(question_embed, question)
+            chunk_ids = self._extract_chunk_ids_from_nodes(path1_results['top_nodes'])
+            chunk_ids.update((path1_results.get('chunk_results') or {}).get('chunk_ids', []))
+            result = {"path1_results": path1_results, "chunk_ids": list(chunk_ids)}
+
         return result
 
     def _hybrid_type_filtered_retrieval(self, question_embed: torch.Tensor, question: str, involved_types: dict) -> Dict:
@@ -752,11 +755,9 @@ class KTRetriever:
         for u, v, data in self.graph.edges(data=True):
             if u in node_set or v in node_set:
                 relation = data.get('relation', '')
-                u_name = self._get_node_name(u)
-                v_name = self._get_node_name(v)
-                one_hop_triples.append((u_name, relation, v_name))
-        
-        return one_hop_triples[:self.top_k]
+                one_hop_triples.append((u, relation, v))
+
+        return list(dict.fromkeys(one_hop_triples))[:self.top_k]
 
     def _filter_nodes_by_schema_type(self, target_types: list) -> list:
         """

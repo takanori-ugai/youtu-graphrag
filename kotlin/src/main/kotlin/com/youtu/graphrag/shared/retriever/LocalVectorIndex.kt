@@ -12,6 +12,8 @@ interface TextEmbedder {
     val modelTag: String
 
     fun embed(text: String): FloatArray
+
+    fun embedAll(texts: List<String>): List<FloatArray> = texts.map(::embed)
 }
 
 interface SemanticVectorIndex<T> {

@@ -1,5 +1,8 @@
 package com.youtu.graphrag.shared.config
 
+import com.fasterxml.jackson.annotation.JsonAlias
+import com.fasterxml.jackson.annotation.JsonProperty
+
 data class DatasetConfig(
     val corpusPath: String = "",
     val qaPath: String = "",
@@ -18,10 +21,10 @@ data class TreeCommConfig(
     val structWeight: Double = 0.3,
     val enableFastMode: Boolean = true,
     val maxTotalCommunities: Int = 100,
-    val enableSummary: Boolean = false,
+    val enableSummary: Boolean = true,
     val mergeThreshold: Double = 0.5,
-    val maxIterations: Int = 4,
-    val summaryMaxWords: Int = 32,
+    val maxIterations: Int = 1,
+    val summaryMaxWords: Int = 99,
 )
 
 data class ConstructionConfig(
@@ -55,6 +58,7 @@ data class AgentConfig(
 )
 
 data class RetrievalStrategyConfig(
+    val algorithm: String = "python",
     val enableParallel: Boolean = true,
     val enabled: List<String> =
         listOf(
@@ -83,6 +87,8 @@ data class RetrievalStrategyConfig(
 data class RetrievalConfig(
     val topK: Int = 5,
     val recallPaths: Int = 2,
+    @param:JsonProperty("top_k_filter")
+    @param:JsonAlias("top_kfilter")
     val topKFilter: Int = 20,
     val similarityThreshold: Double = 0.3,
     val enableQueryEnhancement: Boolean = true,

@@ -6,6 +6,8 @@ import com.youtu.graphrag.shared.config.ConfigManager
 import com.youtu.graphrag.shared.llm.LlmClient
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlin.io.path.createDirectories
 import kotlin.io.path.exists
 import kotlin.io.path.pathString
@@ -48,6 +50,7 @@ class KTBuilderTest {
         val llmClient =
             object : LlmClient {
                 override fun complete(prompt: String): String {
+                    if (prompt.startsWith("Generate names and summaries")) return "[]"
                     observedPrompt = prompt
                     return """
                         {
@@ -185,7 +188,7 @@ class KTBuilderTest {
     }
 
     @Test
-    fun `construction prompt uses novel alias for anony_chs dataset`() {
+    fun `construction prompt uses the general prompt for anony_chs`() {
         val root = Files.createTempDirectory("youtu-graphrag-ktbuilder-prompt-alias-test")
         val schemaPath = root.resolve("schemas/demo.json").also { it.parent.createDirectories() }
         val corpusPath = root.resolve("data/novel_corpus.json").also { it.parent.createDirectories() }
@@ -239,11 +242,11 @@ class KTBuilderTest {
 
         val relationships = builder.buildKnowledgeGraph(corpusPath.pathString)
         assertTrue(relationships.isEmpty())
-        assertTrue(observedPrompt.startsWith("NOVEL::"))
+        assertTrue(observedPrompt.startsWith("GENERAL::"))
     }
 
     @Test
-    fun `construction prompt uses novel_eng_agent alias for anony_eng dataset in agent mode`() {
+    fun `construction prompt uses the general agent prompt for anony_eng`() {
         val root = Files.createTempDirectory("youtu-graphrag-ktbuilder-prompt-alias-agent-test")
         val schemaPath = root.resolve("schemas/demo.json").also { it.parent.createDirectories() }
         val corpusPath = root.resolve("data/novel_eng_corpus.json").also { it.parent.createDirectories() }
@@ -296,7 +299,7 @@ class KTBuilderTest {
             )
 
         builder.buildKnowledgeGraph(corpusPath.pathString)
-        assertTrue(observedPrompt.startsWith("NOVEL_ENG_AGENT::"))
+        assertTrue(observedPrompt.startsWith("GENERAL_AGENT::"))
     }
 
     @Test
@@ -334,7 +337,7 @@ class KTBuilderTest {
                                 "tree_comm" to
                                     mapOf(
                                         "enable_fast_mode" to false,
-                                        "max_total_communities" to 2,
+                                        "max_total_communities" to 1,
                                         "enable_summary" to true,
                                         "merge_threshold" to 0.4,
                                         "max_iterations" to 6,
@@ -344,7 +347,7 @@ class KTBuilderTest {
                     ),
             )
         assertEquals(false, config.treeComm.enableFastMode)
-        assertEquals(2, config.treeComm.maxTotalCommunities)
+        assertEquals(1, config.treeComm.maxTotalCommunities)
         assertEquals(true, config.treeComm.enableSummary)
         assertEquals(0.4, config.treeComm.mergeThreshold)
         assertEquals(6, config.treeComm.maxIterations)
@@ -352,8 +355,8 @@ class KTBuilderTest {
         val llmClient =
             object : LlmClient {
                 override fun complete(prompt: String): String {
-                    if (prompt.startsWith("Summarize this graph community")) {
-                        return ""
+                    if (prompt.startsWith("Generate names and summaries")) {
+                        return """[{"id":"0","name":"Alice and Acme","summary":"Community centered on Alice"}]"""
                     }
                     return """
                         {
@@ -394,6 +397,7 @@ class KTBuilderTest {
                 .firstOrNull { relationship -> relationship.relation == "member_of" }
                 ?.endNode
         assertEquals("community", communityNode?.label)
+        assertEquals("Alice and Acme", communityNode?.properties?.get("name"))
         val description =
             communityNode
                 ?.properties
@@ -404,13 +408,155 @@ class KTBuilderTest {
         val members = communityNode?.properties?.get("members") as? List<*>
         assertTrue(members != null)
         assertTrue(members.contains("Alice"))
-        assertTrue(members.contains("Acme"))
+        assertEquals(2, members.count { it == "Acme" })
 
         val graphPath = root.resolve("output/graphs/treecomm_ds_new.json")
         assertTrue(graphPath.exists())
         val graphText = graphPath.readText()
         assertTrue("\"member_of\"" in graphText)
         assertTrue("\"keyword_of\"" in graphText)
+    }
+
+    @Test
+    fun `empty extraction does not skip the next document`() {
+        val root = Files.createTempDirectory("youtu-graphrag-ktbuilder-empty-extraction")
+        val corpus = root.resolve("corpus.json")
+        corpus.writeText("""[{"text":"First document."},{"title":"Second document"}]""")
+        val prompts = mutableListOf<String>()
+        val builder =
+            KTBuilder(
+                datasetName = "demo",
+                schemaPath = root.resolve("schema.json").pathString,
+                mode = "noagent",
+                config = createTestConfig(root, "noagent").apply {
+                    overrideConfig(mapOf("construction" to mapOf("max_workers" to 1)))
+                },
+                rootDir = root,
+                llmClient =
+                    object : LlmClient {
+                        override fun complete(prompt: String): String {
+                            if (prompt.startsWith("Generate names and summaries")) return "[]"
+                            prompts.add(prompt)
+                            return if (prompts.size == 1) "" else """{"triples":[["Alice","leads","Project Alpha"]]}"""
+                        }
+                    },
+            )
+
+        val relationships = builder.buildKnowledgeGraph(corpus.pathString)
+
+        assertEquals(2, prompts.size)
+        assertTrue(prompts[1].contains("Second document"))
+        assertTrue(relationships.any { it.relation == "leads" })
+    }
+
+    @Test
+    fun `agent applies schema updates before extracting the next document`() {
+        val root = Files.createTempDirectory("ktbuilder-schema-workers")
+        val schema = root.resolve("schema.json").also { it.writeText("""{"Nodes":["existing"]}""") }
+        val corpus = root.resolve("corpus.json").also { it.writeText("""["First input","Second input"]""") }
+        val builder =
+            KTBuilder(
+                datasetName = "demo",
+                schemaPath = schema.pathString,
+                mode = "agent",
+                config = createTestConfig(root, "agent").apply {
+                    overrideConfig(mapOf("construction" to mapOf("max_workers" to 2)))
+                },
+                rootDir = root,
+                llmClient =
+                    object : LlmClient {
+                        override fun complete(prompt: String): String {
+                            val type = if ("First input" in prompt) "first" else "second"
+                            if (type == "second") assertTrue(prompt.contains("\"first\""))
+                            return """{"new_schema_types":{"nodes":["$type"]}}"""
+                        }
+                    },
+            )
+
+        builder.buildKnowledgeGraph(corpus.pathString)
+
+        val nodes = mapper.readTree(schema.toFile()).path("Nodes").map { it.asText() }.toSet()
+        assertEquals(setOf("existing", "first", "second"), nodes)
+        assertEquals(listOf("existing", "first", "second"), mapper.readTree(schema.toFile()).path("Nodes").map { it.asText() })
+        val chunks = root.resolve("output/chunks/demo.txt").readText()
+        assertTrue(chunks.contains("\tChunk: First input\n"))
+        assertTrue(chunks.contains("\tChunk: Second input\n"))
+    }
+
+    @Test
+    fun `later document completion does not change first corpus provenance`() {
+        val root = Files.createTempDirectory("ktbuilder-input-order")
+        val corpus = root.resolve("corpus.json").also { it.writeText("""["First input","Second input"]""") }
+        val schema = root.resolve("schema.json")
+        val config = createTestConfig(root, "noagent").apply {
+            overrideConfig(mapOf("construction" to mapOf("max_workers" to 2, "tree_comm" to mapOf("enable_summary" to false))))
+        }
+        val graph =
+            KTBuilder(
+                datasetName = "demo",
+                schemaPath = schema.pathString,
+                mode = "noagent",
+                config = config,
+                rootDir = root,
+                llmClient =
+                    object : LlmClient {
+                        private val secondReady = CountDownLatch(1)
+
+                        override fun complete(prompt: String): String =
+                            if ("First input" in prompt) {
+                                check(secondReady.await(5, TimeUnit.SECONDS))
+                                """{"triples":[["Alice","leads","Acme"]]}"""
+                            } else {
+                                secondReady.countDown()
+                                """{"triples":[["Alice","visits","Tokyo"]]}"""
+                            }
+                    },
+            ).buildKnowledgeGraph(corpus.pathString)
+
+        val lines = root.resolve("output/chunks/demo.txt").readText().lineSequence().filter { it.isNotEmpty() }.toList()
+        val firstId = lines.first().substringAfter("id: ").substringBefore('\t')
+        assertEquals(firstId, graph.single { it.relation == "visits" }.startNode.properties["chunk id"])
+        assertTrue(lines.first().endsWith("First input"))
+        assertTrue(lines.last().endsWith("Second input"))
+    }
+
+    @Test
+    fun `entity staging and deduplication follow the constructor mode`() {
+        val root = Files.createTempDirectory("ktbuilder-entity-staging")
+        val corpus = root.resolve("corpus.json").also { it.writeText("""[{"text":"Alice leads Acme."},]""") }
+        val extraction =
+            """
+            {
+              "attributes":{"Alice":["role: author"]},
+              "triples":[["Alice","leads","Acme"],["Alice","leads","Acme"]],
+              "entity_types":{"Alice":"person","Acme":"organization"}
+            }
+            """.trimIndent()
+        for (mode in listOf("agent", "noagent")) {
+            val graph =
+                KTBuilder(
+                    datasetName = "demo",
+                    schemaPath = root.resolve("schema.json").pathString,
+                    mode = mode,
+                    config = createTestConfig(root, mode),
+                    rootDir = root,
+                    llmClient =
+                        object : LlmClient {
+                            override fun complete(prompt: String): String =
+                                if (prompt.startsWith("Generate names and summaries")) "[]" else extraction
+                        },
+                ).buildKnowledgeGraph(corpus.pathString)
+            val attributes = graph.single { it.relation == "has_attribute" }
+            val triples = graph.filter { it.relation == "leads" }
+            if (mode == "agent") {
+                assertEquals(1, triples.size)
+                assertTrue(attributes.startNode === triples.single().startNode)
+            } else {
+                assertEquals(2, triples.size)
+                assertTrue(triples.none { it.startNode === attributes.startNode })
+                assertTrue(triples.first().startNode !== triples.last().startNode)
+            }
+        }
     }
 
     private fun createTestConfig(
