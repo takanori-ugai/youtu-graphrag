@@ -208,43 +208,44 @@ class KTRetriever private constructor(
             )
 
         private val DEFAULT_BACKEND_IRCOT =
-            "\n" + """
-            You are an expert knowledge assistant using iterative retrieval with chain-of-thought reasoning.
-            Current Question: {original_question}
-            Current Iteration Query: {current_iteration_query}
-            Knowledge Context:
-            {context}
-            Previous Thoughts: {previous_thoughts}
-            Instructions:
-            1. If enough info answer with: So the answer is: <answer>
-            2. Else propose new query with: The new query is: <query>
-            Your reasoning:
-            """.trimIndent() + "\n"
+            "\n" +
+                """
+                You are an expert knowledge assistant using iterative retrieval with chain-of-thought reasoning.
+                Current Question: {original_question}
+                Current Iteration Query: {current_iteration_query}
+                Knowledge Context:
+                {context}
+                Previous Thoughts: {previous_thoughts}
+                Instructions:
+                1. If enough info answer with: So the answer is: <answer>
+                2. Else propose new query with: The new query is: <query>
+                Your reasoning:
+                """.trimIndent() + "\n"
 
         private val DEFAULT_MAIN_IRCOT =
             pythonIndentedPrompt(
                 """
-            You are an expert knowledge assistant using iterative retrieval with chain-of-thought reasoning.
+                You are an expert knowledge assistant using iterative retrieval with chain-of-thought reasoning.
 
-            Current Question: {current_query}
+                Current Question: {current_query}
 
-            Available Knowledge Context:
-            {context}
+                Available Knowledge Context:
+                {context}
 
-            Previous Thoughts: {previous_thoughts}
+                Previous Thoughts: {previous_thoughts}
 
-            Step {step}: Please think step by step about what additional information you need to answer the question completely and accurately.
+                Step {step}: Please think step by step about what additional information you need to answer the question completely and accurately.
 
-            Instructions:
-            1. Analyze the current knowledge context and the question
-            2. Consider the initial analysis from noagent mode (if available in previous thoughts)
-            3. Think about what information might be missing or unclear
-            4. If you have enough information to answer, in the end of your response, write "So the answer is:" followed by your final answer
-            5. If you need more information, in the end of your response, write a specific query begin with "The new query is:" to retrieve additional relevant information
-            6. Be specific and focused in your reasoning
-            7. Build upon the initial analysis to provide deeper insights
+                Instructions:
+                1. Analyze the current knowledge context and the question
+                2. Consider the initial analysis from noagent mode (if available in previous thoughts)
+                3. Think about what information might be missing or unclear
+                4. If you have enough information to answer, in the end of your response, write "So the answer is:" followed by your final answer
+                5. If you need more information, in the end of your response, write a specific query begin with "The new query is:" to retrieve additional relevant information
+                6. Be specific and focused in your reasoning
+                7. Build upon the initial analysis to provide deeper insights
 
-            Your reasoning:
+                Your reasoning:
                 """.trimIndent(),
                 indent = 28,
                 indentBlankLines = true,
@@ -279,7 +280,10 @@ class KTRetriever private constructor(
                 }
             }
 
-        private fun renderContextPrompt(template: String, variables: Map<String, String>): String =
+        private fun renderContextPrompt(
+            template: String,
+            variables: Map<String, String>,
+        ): String =
             PROMPT_PLACEHOLDERS.replace(template) { match ->
                 when (match.value) {
                     "{{" -> "{"
@@ -297,6 +301,7 @@ class KTRetriever private constructor(
             mode: String,
             config: ConfigManager,
             rootDir: Path = Path.of("."),
+            chunkPathOverride: Path? = null,
         ): KTRetriever {
             require(datasetName.isNotBlank() && graphPath.isNotBlank() && schemaPath.isNotBlank()) {
                 "datasetName, graphPath, and schemaPath must be non-blank"
@@ -309,23 +314,63 @@ class KTRetriever private constructor(
             val builder = IndexBuilder(datasetName, config, rootDir, embedder)
             val queryNlp = QueryNlpFactory.create(config = config, rootDir = rootDir)
 
-            val chunkPath = builder.resolvePath("${config.output.chunksDir}/$datasetName.txt")
+            val defaultChunks = builder.resolvePath("${config.output.chunksDir}/$datasetName.txt")
+            val chunkPath = chunkPathOverride ?: defaultChunks
             val (relationships, chunks) =
-                withArtifactLock(chunkPath) {
-                    builder.loadRelationships(builder.resolvePath(graphPath)) to builder.loadChunks(chunkPath)
+                withArtifactLock(chunkPath, shared = true) {
+                    val existingChunks = if (chunkPath.exists()) chunkPath else defaultChunks
+                    builder.loadRelationships(builder.resolvePath(graphPath)) to builder.loadChunks(existingChunks)
                 }
             val pythonSearch =
-                if (config.retrieval.strategy.algorithm == "python") {
+                if (config.retrieval.strategy.algorithm == "python" && config.retrieval.enableReranking) {
                     // Python's constructor uses 5 as the sentinel for the configured candidate budget.
                     val candidateLimit = if (topK == 5) config.retrieval.topK else topK
-                    PythonGraphSearch(
-                        relationships,
-                        chunks,
-                        candidateLimit.coerceAtLeast(0),
-                        recallPaths,
-                        embedder,
-                        builder::preparePythonVectors,
-                    )
+
+                    fun buildSearch(
+                        activeEmbedder: TextEmbedder,
+                        fallback: (() -> PythonGraphSearch)? = null,
+                    ): PythonGraphSearch {
+                        val vectorBuilder =
+                            if (activeEmbedder ===
+                                embedder
+                            ) {
+                                builder
+                            } else {
+                                IndexBuilder(datasetName, config, rootDir, activeEmbedder)
+                            }
+                        return PythonGraphSearch(
+                            relationships,
+                            chunks,
+                            candidateLimit.coerceAtLeast(0),
+                            recallPaths,
+                            activeEmbedder,
+                            preserveNodeIdentity = graphPath.endsWith(".graphml", ignoreCase = true),
+                            fallbackSearch = fallback,
+                            loadVectors = vectorBuilder::preparePythonVectors,
+                        )
+                    }
+
+                    if (embedder is OpenAiTextEmbedder) {
+                        val fallback by lazy {
+                            PythonGraphSearch(
+                                relationships,
+                                chunks,
+                                candidateLimit.coerceAtLeast(0),
+                                recallPaths,
+                                embedder.fallback,
+                                preserveNodeIdentity = graphPath.endsWith(".graphml", ignoreCase = true),
+                                loadVectors = { texts -> texts.associateWith(embedder.fallback::embed) },
+                            )
+                        }
+                        try {
+                            buildSearch(embedder.strictEmbedder()) { fallback }
+                        } catch (error: RemoteEmbeddingUnavailable) {
+                            logger.warn(error) { "Using hash embeddings for this retrieval session." }
+                            fallback
+                        }
+                    } else {
+                        buildSearch(embedder)
+                    }
                 } else {
                     null
                 }
@@ -1112,8 +1157,11 @@ private class IndexBuilder(
                     null
                 }
             val restored = if (caching) loadEmbeddingCache(cachePath, npzPath, fingerprint) else RestoredEmbeddingCache()
-            val ambiguousKeys = records.groupBy(key)
-                .filterValues { group -> group.map(text).distinct().size > 1 }.keys
+            val ambiguousKeys =
+                records
+                    .groupBy(key)
+                    .filterValues { group -> group.map(text).distinct().size > 1 }
+                    .keys
             val vectorsByKey = linkedMapOf<String, FloatArray>()
             var changed = false
             val vectors =
@@ -1157,10 +1205,11 @@ private class IndexBuilder(
         val digest = MessageDigest.getInstance("SHA-256")
         val keyPrefix = "${embedder.modelTag}:${embedder.dimensions}\u0000".toByteArray(Charsets.UTF_8)
         val hex = HexFormat.of()
-        val keys = texts.associateWith { text ->
-            digest.update(keyPrefix)
-            hex.formatHex(digest.digest(text.toByteArray(Charsets.UTF_8)))
-        }
+        val keys =
+            texts.associateWith { text ->
+                digest.update(keyPrefix)
+                hex.formatHex(digest.digest(text.toByteArray(Charsets.UTF_8)))
+            }
         val vectors = linkedMapOf<String, FloatArray>()
         val missing = mutableListOf<String>()
         keys.forEach { (text, key) ->
@@ -1176,6 +1225,8 @@ private class IndexBuilder(
                 } catch (error: InterruptedException) {
                     throw error
                 } catch (error: CancellationException) {
+                    throw error
+                } catch (error: RemoteEmbeddingUnavailable) {
                     throw error
                 } catch (error: Exception) {
                     logger.debug(error) { "Embedding batch failed. Retrying individual inputs." }
@@ -1202,8 +1253,7 @@ private class IndexBuilder(
         return vectors
     }
 
-    private fun isValidEmbedding(vector: FloatArray): Boolean =
-        vector.size == embedder.dimensions && vector.all(Float::isFinite)
+    private fun isValidEmbedding(vector: FloatArray): Boolean = vector.size == embedder.dimensions && vector.all(Float::isFinite)
 
     private fun loadEmbeddingCache(
         cachePath: Path,
@@ -1222,9 +1272,8 @@ private class IndexBuilder(
                 null
             }
 
-        if (metadata != null &&
-            (metadata.modelTag != cacheModelTag || metadata.dimensions != embedder.dimensions ||
-                (expectedFingerprint != null && metadata.inputFingerprint != expectedFingerprint))
+        if ((expectedFingerprint != null && metadata?.inputFingerprint != expectedFingerprint) ||
+            (metadata != null && (metadata.modelTag != cacheModelTag || metadata.dimensions != embedder.dimensions))
         ) {
             logger.info { "Embedding cache metadata does not match the model or input at $cachePath. Rebuilding." }
             return RestoredEmbeddingCache()
@@ -1236,7 +1285,8 @@ private class IndexBuilder(
                     check(metadata?.npzSha256 == null || metadata.npzSha256 == fileSha256(cacheNpzPath)) {
                         "NPZ checksum does not match cache metadata"
                     }
-                    NpzEmbeddingCache.read(cacheNpzPath, embedder.dimensions)
+                    NpzEmbeddingCache
+                        .read(cacheNpzPath, embedder.dimensions)
                         .filterValues(::isValidEmbedding)
                 }.getOrElse { error ->
                     logger.warn(error) { "Failed to restore NPZ embeddings from $cacheNpzPath. Trying JSON cache." }
@@ -1248,7 +1298,9 @@ private class IndexBuilder(
         }
 
         val vectors =
-            metadata?.vectors.orEmpty()
+            metadata
+                ?.vectors
+                .orEmpty()
                 .mapValues { (_, values) -> values.toFloatArray() }
                 .filterValues(::isValidEmbedding)
         return RestoredEmbeddingCache(vectors, needsRepair = true)
@@ -1338,7 +1390,6 @@ private class IndexBuilder(
         val candidate = Path.of(path)
         return if (candidate.isAbsolute) candidate else rootDir.resolve(candidate)
     }
-
 }
 
 private fun Map<String, Any?>.toStringValueMap(): Map<String, String> =

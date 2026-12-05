@@ -21,7 +21,7 @@ Port the Python GraphRAG system (`../backend.py`, `../main.py`, `../models/*`) t
 
 - Graph and chunk files retain the Python JSON relationship and text formats. A configured CLI `graph_output` can also use legacy GraphML.
 - Reconstruction keeps the previous graph and chunks until the replacement files are ready. The JVM restores the prior chunks if publishing the replacement graph fails.
-- Embedding caches validate the model, input identity, and NPZ checksum on restore. A usable JSON copy can repair a missing or inconsistent NPZ. Python FAISS and PyTorch artifacts are rebuilt from the portable graph and chunk files.
+- Fingerprinted embedding caches require matching input metadata on restore. Model and NPZ checksum checks use the metadata when present. A usable JSON copy can repair a missing or inconsistent NPZ. To rebuild Python FAISS or PyTorch artifacts from a custom Kotlin GraphML export, convert the graph to the Python JSON relationship format, configure its JSON path, and put the matching chunks in `output/chunks/{dataset}.txt`. Kotlin writes chunks for custom graph outputs beside the graph as `{graph-filename}.chunks.txt`.
 
 ### Priority directive
 CLI migration parity is prioritized on the critical path.
@@ -48,7 +48,7 @@ CLI migration parity is prioritized on the critical path.
 - Python source: `../models/retriever/enhanced_kt_retriever.py`, `../models/retriever/faiss_filter.py`
 - Kotlin source: [KTRetriever.kt](file:///home/ugai/youtu-graphrag/kotlin/src/main/kotlin/com/youtu/graphrag/shared/retriever/KTRetriever.kt)
 - The default search follows the Python node/relation and triple paths with local all-MiniLM-L6-v2 embeddings. Schema types restrict node seeds while the independent triple path remains available when `recall_paths` is greater than one.
-- The JVM implementation uses exact inner-product ranking and JSON/NPZ caches keyed by embedding model and input text. Kotlin's weighted fusion remains available through `retrieval.strategy.algorithm=hybrid`.
+- The JVM implementation uses exact inner-product ranking and JSON/NPZ caches keyed by embedding model and input text. Kotlin's weighted fusion remains available through `retrieval.strategy.algorithm=hybrid`. Configurations that disable reranking use the hybrid path, as do older files with explicit strategy lists or weights and no algorithm.
 - Verification covers fixed-vector ranking and output formatting alongside the existing hybrid and NLP fixtures.
 
 ### D. Decomposer + IRCoT

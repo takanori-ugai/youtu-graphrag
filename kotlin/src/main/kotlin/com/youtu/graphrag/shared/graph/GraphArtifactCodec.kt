@@ -16,7 +16,10 @@ internal object GraphArtifactCodec {
     private val propertiesType = object : TypeReference<Map<String, Any?>>() {}
     private val relationshipsType = object : TypeReference<List<GraphRelationship>>() {}
 
-    fun read(path: Path, mapper: ObjectMapper): List<GraphRelationship> =
+    fun read(
+        path: Path,
+        mapper: ObjectMapper,
+    ): List<GraphRelationship> =
         if (path.fileName.toString().endsWith(".graphml", ignoreCase = true)) {
             readGraphMl(path, mapper)
         } else {
@@ -36,17 +39,22 @@ internal object GraphArtifactCodec {
         }
     }
 
-    private fun readGraphMl(path: Path, mapper: ObjectMapper): List<GraphRelationship> {
-        val factory = DocumentBuilderFactory.newInstance().apply {
-            isNamespaceAware = true
-            setFeature("http://apache.org/xml/features/disallow-doctype-decl", true)
-            setAttribute(XMLConstants.ACCESS_EXTERNAL_DTD, "")
-            setAttribute(XMLConstants.ACCESS_EXTERNAL_SCHEMA, "")
-        }
+    private fun readGraphMl(
+        path: Path,
+        mapper: ObjectMapper,
+    ): List<GraphRelationship> {
+        val factory =
+            DocumentBuilderFactory.newInstance().apply {
+                isNamespaceAware = true
+                setFeature("http://apache.org/xml/features/disallow-doctype-decl", true)
+                setAttribute(XMLConstants.ACCESS_EXTERNAL_DTD, "")
+                setAttribute(XMLConstants.ACCESS_EXTERNAL_SCHEMA, "")
+            }
         val root = Files.newInputStream(path).use { factory.newDocumentBuilder().parse(it).documentElement }
         require(root.localName == "graphml") { "Invalid GraphML document" }
         val keys = root.children("key").associate { it.getAttribute("id") to it.getAttribute("attr.name") }
         val graph = root.children("graph").single()
+
         fun fields(element: Element): Map<String, String> =
             element.children("data").associate { datum ->
                 val key = datum.getAttribute("key")
@@ -76,7 +84,11 @@ internal object GraphArtifactCodec {
         }
     }
 
-    private fun writeGraphMl(path: Path, relationships: List<GraphRelationship>, mapper: ObjectMapper) {
+    private fun writeGraphMl(
+        path: Path,
+        relationships: List<GraphRelationship>,
+        mapper: ObjectMapper,
+    ) {
         val ids = IdentityHashMap<GraphNode, String>()
         val nodes = mutableListOf<GraphNode>()
         for (edge in relationships) {
@@ -94,7 +106,7 @@ internal object GraphArtifactCodec {
                 xml.writeStartElement("graphml")
                 xml.writeDefaultNamespace(GRAPHML_NAMESPACE)
                 xml.key("d0", "node", "label", "string")
-                xml.key("d1", "node", "properties", "string")
+                xml.key("d1", "node", "d1", "string")
                 xml.key("d2", "node", "level", "long")
                 xml.key("d3", "edge", "relation", "string")
                 xml.writeStartElement("graph")
@@ -104,12 +116,13 @@ internal object GraphArtifactCodec {
                     xml.writeAttribute("id", ids.getValue(node))
                     xml.data("d0", node.label)
                     xml.data("d1", mapper.writeValueAsString(node.properties))
-                    val level = when (node.label) {
-                        "attribute" -> "1"
-                        "keyword" -> "3"
-                        "community" -> "4"
-                        else -> "2"
-                    }
+                    val level =
+                        when (node.label) {
+                            "attribute" -> "1"
+                            "keyword" -> "3"
+                            "community" -> "4"
+                            else -> "2"
+                        }
                     xml.data("d2", level)
                     xml.writeEndElement()
                 }
@@ -131,7 +144,12 @@ internal object GraphArtifactCodec {
     private fun Element.children(tag: String): List<Element> =
         (0 until childNodes.length).mapNotNull { childNodes.item(it) as? Element }.filter { it.localName == tag }
 
-    private fun XMLStreamWriter.key(id: String, target: String, name: String, type: String) {
+    private fun XMLStreamWriter.key(
+        id: String,
+        target: String,
+        name: String,
+        type: String,
+    ) {
         writeEmptyElement("key")
         writeAttribute("id", id)
         writeAttribute("for", target)
@@ -139,9 +157,18 @@ internal object GraphArtifactCodec {
         writeAttribute("attr.type", type)
     }
 
-    private fun XMLStreamWriter.data(id: String, content: String) {
+    private fun XMLStreamWriter.data(
+        id: String,
+        content: String,
+    ) {
         writeStartElement("data")
         writeAttribute("key", id)
+        require(
+            content.codePoints().allMatch {
+                it == 0x9 || it == 0xA || it == 0xD || it in 0x20..0xD7FF ||
+                    it in 0xE000..0xFFFD || it in 0x10000..0x10FFFF
+            },
+        ) { "GraphML data contains a character forbidden by XML 1.0" }
         writeCharacters(content)
         writeEndElement()
     }

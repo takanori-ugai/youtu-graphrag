@@ -15,6 +15,11 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
 class GraphConstructionServiceTest {
+    private val emptyExtractionClient =
+        object : com.youtu.graphrag.shared.llm.LlmClient {
+            override fun complete(prompt: String): String = "{}"
+        }
+
     private val mapper = ObjectMapper().registerKotlinModule()
 
     @Test
@@ -33,7 +38,7 @@ class GraphConstructionServiceTest {
                 ),
         )
 
-        val service = GraphConstructionService(config = config, rootDir = root)
+        val service = GraphConstructionService(config = config, rootDir = root, llmClient = emptyExtractionClient)
         val result = service.constructGraph("sample_ds")
 
         assertTrue(result.success)
@@ -73,7 +78,7 @@ class GraphConstructionServiceTest {
             ),
         )
 
-        val service = GraphConstructionService(config = config, rootDir = root)
+        val service = GraphConstructionService(config = config, rootDir = root, llmClient = emptyExtractionClient)
         val result = service.constructGraph("missing_dataset")
 
         assertTrue(result.success)
@@ -109,7 +114,7 @@ class GraphConstructionServiceTest {
         Files.writeString(otherChunks, "unrelated dataset evidence")
         Files.writeString(qaReport, "[]")
 
-        val service = GraphConstructionService(config = config, rootDir = root)
+        val service = GraphConstructionService(config = config, rootDir = root, llmClient = emptyExtractionClient)
         service.constructGraph("stale_ds")
 
         assertTrue(!root.resolve("output/graphs/stale_ds_old.json").exists())
@@ -128,7 +133,7 @@ class GraphConstructionServiceTest {
     fun `construct graph throws when no dataset corpus and no demo corpus`() {
         val root = createRootDir()
         val config = createTestConfig(root)
-        val service = GraphConstructionService(config = config, rootDir = root)
+        val service = GraphConstructionService(config = config, rootDir = root, llmClient = emptyExtractionClient)
 
         assertFailsWith<DatasetNotFoundException> {
             service.constructGraph("no_data")
@@ -139,7 +144,7 @@ class GraphConstructionServiceTest {
     fun `reconstruct graph requires existing non-demo dataset`() {
         val root = createRootDir()
         val config = createTestConfig(root)
-        val service = GraphConstructionService(config = config, rootDir = root)
+        val service = GraphConstructionService(config = config, rootDir = root, llmClient = emptyExtractionClient)
 
         root.resolve("data/demo").createDirectories()
         mapper.writerWithDefaultPrettyPrinter().writeValue(
@@ -162,7 +167,7 @@ class GraphConstructionServiceTest {
             documents = listOf(mapOf("title" to "Doc", "text" to "Existing dataset corpus text.")),
         )
 
-        val service = GraphConstructionService(config = config, rootDir = root)
+        val service = GraphConstructionService(config = config, rootDir = root, llmClient = emptyExtractionClient)
         val result = service.reconstructGraph("existing_ds")
 
         assertTrue(result.success)
@@ -174,7 +179,7 @@ class GraphConstructionServiceTest {
     @Test
     fun `visualization reads both Python graph formats`() {
         val root = createRootDir()
-        val service = GraphConstructionService(config = createTestConfig(root), rootDir = root)
+        val service = GraphConstructionService(config = createTestConfig(root), rootDir = root, llmClient = emptyExtractionClient)
         val directory = root.resolve("output/graphs").also { it.createDirectories() }
         Files.writeString(
             directory.resolve("relations_new.json"),
@@ -225,7 +230,7 @@ class GraphConstructionServiceTest {
         val corpus = root.resolve("data/uploaded/preserved/corpus.json")
         corpus.parent.createDirectories()
         Files.writeString(corpus, "invalid corpus")
-        val service = GraphConstructionService(createTestConfig(root), rootDir = root)
+        val service = GraphConstructionService(createTestConfig(root), rootDir = root, llmClient = emptyExtractionClient)
 
         assertFailsWith<Exception> { service.reconstructGraph("preserved") }
 

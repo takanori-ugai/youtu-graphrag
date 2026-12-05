@@ -116,6 +116,7 @@ class FastTreeCommTest {
             object : TextEmbedder {
                 override val dimensions = 1
                 override val modelTag = "fixture"
+
                 override fun embed(text: String): FloatArray {
                     texts += text
                     return floatArrayOf(texts.size.toFloat())

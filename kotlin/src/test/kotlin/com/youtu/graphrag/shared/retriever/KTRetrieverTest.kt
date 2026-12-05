@@ -84,9 +84,10 @@ class KTRetrieverTest {
         val config = ConfigManager("config/base_config.json")
         config.overrideConfig(
             mapOf(
-                "prompts" to mapOf(
-                    "retrieval" to mapOf("general" to "{{example}} {question} / {context}", "novel" to "NOVEL::{question}"),
-                ),
+                "prompts" to
+                    mapOf(
+                        "retrieval" to mapOf("general" to "{{example}} {question} / {context}", "novel" to "NOVEL::{question}"),
+                    ),
             ),
         )
         val retriever = createRetriever(datasetName = "anony_chs", config = config)
@@ -836,9 +837,15 @@ class KTRetrieverTest {
         val original = NpzEmbeddingCache.read(cache, embedder.dimensions).getValue("c1")
         assertTrue(original.contentEquals(embedder.embed(oldText)))
 
+        val sentinel = FloatArray(embedder.dimensions) { 0.25f }
+        val metadata = cache.resolveSibling("chunk_embedding_cache.json").toFile()
+        val mapper = ObjectMapper().registerKotlinModule()
+        val payload = mapper.readTree(metadata) as ObjectNode
+        payload.putObject("vectors").putArray("c1").apply { sentinel.forEach { add(it) } }
+        mapper.writeValue(metadata, payload)
         NpzEmbeddingCache.write(cache, mapOf("c1" to FloatArray(embedder.dimensions) { 8f }), embedder.dimensions)
         createRetriever(datasetName = "restore", config = config, rootDir = root)
-        assertTrue(NpzEmbeddingCache.read(cache, embedder.dimensions).getValue("c1").contentEquals(original))
+        assertTrue(NpzEmbeddingCache.read(cache, embedder.dimensions).getValue("c1").contentEquals(sentinel))
 
         writeChunks(chunks, listOf("c1" to newText))
         createRetriever(datasetName = "restore", config = config, rootDir = root)
@@ -896,7 +903,7 @@ class KTRetrieverTest {
     }
 
     @Test
-    fun `buildIndices ingests npz embedding caches`() {
+    fun `buildIndices replaces NPZ embeddings without provenance`() {
         val root = Files.createTempDirectory("youtu-graphrag-retriever-npz-cache-load-test")
         val config = createTestConfig(root)
         val datasetName = "npz_cache_load_ds"
@@ -936,31 +943,13 @@ class KTRetrieverTest {
             expectedDimensions = dims,
         )
 
-        val retriever =
-            createRetriever(
-                datasetName = datasetName,
-                config = config,
-                graphPath = graphPath.toString(),
-                rootDir = root,
-            )
+        createRetriever(datasetName = datasetName, config = config, graphPath = graphPath.toString(), rootDir = root)
 
-        val tripleCacheTree = mapper.readTree(cacheRoot.resolve("triple_embedding_cache.json").toFile())
-        val chunkCacheTree = mapper.readTree(cacheRoot.resolve("chunk_embedding_cache.json").toFile())
-        val tripleFirst =
-            tripleCacheTree
-                .path("vectors")
-                .path("[\"PtNodeA\", \"relates_to\", \"PtNodeB\"]")
-                .path(0)
-                .asDouble()
-        val chunkFirst =
-            chunkCacheTree
-                .path("vectors")
-                .path("c1")
-                .path(0)
-                .asDouble()
-
-        assertEquals(1.0, tripleFirst)
-        assertEquals(1.0, chunkFirst)
+        val chunkVector = NpzEmbeddingCache.read(cacheRoot.resolve("chunk_embedding_cache.npz"), dims).getValue("c1")
+        assertTrue(chunkVector.contentEquals(HashTextEmbedder().embed("PtNodeA relates to PtNodeB.")))
+        val tripleVectors = NpzEmbeddingCache.read(cacheRoot.resolve("triple_embedding_cache.npz"), dims)
+        assertTrue(tripleVectors.values.single().any { it != 0f })
+        assertTrue(!tripleVectors.values.single().contentEquals(customVector))
         assertTrue(cacheRoot.resolve("triple_embedding_cache.npz").exists())
         assertTrue(cacheRoot.resolve("chunk_embedding_cache.npz").exists())
     }

@@ -35,5 +35,7 @@ class GraphArtifactCodecTest {
         val restored = directory.resolve("saved.graphml")
         GraphArtifactCodec.write(restored, restored, relationships, mapper)
         assertEquals(relationships, GraphArtifactCodec.read(restored, mapper))
+        val fixture = requireNotNull(javaClass.getResource("/parity/kotlin.graphml")).readText().trim()
+        assertEquals(fixture.substringAfter("?>"), Files.readString(restored).substringAfter("?>"))
     }
 }

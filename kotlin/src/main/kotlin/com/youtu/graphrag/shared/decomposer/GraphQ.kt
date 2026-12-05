@@ -170,7 +170,8 @@ class GraphQ(
         when (value) {
             is List<*> -> {
                 value
-                    .filterIsInstance<String>().map { it.trim() }
+                    .filterIsInstance<String>()
+                    .map { it.trim() }
                     .filter { it.isNotBlank() }
             }
 

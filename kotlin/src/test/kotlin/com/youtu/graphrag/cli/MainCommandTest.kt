@@ -60,7 +60,8 @@ class MainCommandTest {
         val qaPath = dataDir.resolve("demo.json")
         val schemaPath = schemasDir.resolve("demo.json")
         val graphOutputPath = tempDir.resolve("persisted/custom-demo.graphml")
-        val chunkOutputPath = outputChunks.resolve("demo.txt")
+        val chunkOutputPath = graphOutputPath.resolveSibling("${graphOutputPath.fileName}.chunks.txt")
+        val serverChunks = outputChunks.resolve("demo.txt").also { it.writeText("existing server chunks") }
         val qaResultPath = outputLogs.resolve("demo_qa_results.json")
         val qaSummaryPath = outputLogs.resolve("demo_qa_summary.json")
 
@@ -120,6 +121,7 @@ class MainCommandTest {
                         prompt.contains("Gold Answer: 東京") -> "1 because it is correct"
                         prompt.contains("expert evaluator", ignoreCase = true) -> "1"
                         prompt.contains("decompose") -> "{\"sub_questions\": [{\"sub-question\": \"Who leads Project Alpha?\"}]}"
+                        prompt.contains("extract", ignoreCase = true) -> "{}"
                         else -> "Alice is the leader."
                     }
             }
@@ -133,6 +135,7 @@ class MainCommandTest {
         assertTrue(graphOutputPath.exists(), "Graph output should be generated at graph_output")
         assertTrue(!outputGraphs.resolve("demo_new.json").exists())
         assertTrue(chunkOutputPath.exists(), "Chunk output should be generated")
+        assertEquals("existing server chunks", serverChunks.readText())
         assertTrue(qaResultPath.exists(), "QA result output should be generated")
         assertTrue(qaSummaryPath.exists(), "QA summary output should be generated")
 

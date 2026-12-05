@@ -2,6 +2,7 @@ package com.youtu.graphrag.shared.retriever
 
 import com.youtu.graphrag.shared.graph.GraphNode
 import com.youtu.graphrag.shared.graph.GraphRelationship
+import java.util.IdentityHashMap
 import java.util.Locale
 import java.util.PriorityQueue
 import kotlin.math.sqrt
@@ -12,6 +13,8 @@ internal class PythonGraphSearch(
     private val topK: Int,
     private val recallPaths: Int,
     private val embedder: TextEmbedder,
+    preserveNodeIdentity: Boolean = false,
+    private val fallbackSearch: (() -> PythonGraphSearch)? = null,
     loadVectors: (List<String>) -> Map<String, FloatArray>,
 ) {
     private data class NodeKey(
@@ -26,14 +29,17 @@ internal class PythonGraphSearch(
         val properties: Map<String, Any?>,
     ) {
         val text =
-            "${name} ${properties["description"].asDisplayText()}".trim().ifBlank { "[Node: ${label}_$id]" }
+            "$name ${properties["description"].asDisplayText()}".trim().ifBlank { "[Node: ${label}_$id]" }
         val indexText = "${name.ifBlank { "none" }},${properties["description"].asDisplayText().ifBlank { "none" }}"
         val schemaType = properties["schema_type"].asDisplayText()
-        val chunkId = properties["chunk id"].asDisplayText()
         val displayProperties =
-            properties.filterKeys { it !in HIDDEN_PROPERTIES }.entries
+            properties
+                .filterKeys { it !in HIDDEN_PROPERTIES }
+                .entries
                 .joinToString(", ") { (key, value) -> "$key: ${value.asDisplayText()}" }
-                .takeIf { it.isNotEmpty() }?.let { "[$it]" }.orEmpty()
+                .takeIf { it.isNotEmpty() }
+                ?.let { "[$it]" }
+                .orEmpty()
     }
 
     private data class Edge(
@@ -49,6 +55,7 @@ internal class PythonGraphSearch(
 
     private val nodes = mutableListOf<Node>()
     private val edges: List<Edge>
+    private val chunkReferences: Map<Edge, Set<String>>
     private val outgoing: Map<Int, List<Edge>>
     private val incident: Map<Int, List<Edge>>
     private val relations: List<String>
@@ -58,28 +65,54 @@ internal class PythonGraphSearch(
 
     init {
         val ids = mutableMapOf<NodeKey, Int>()
+        val identities = IdentityHashMap<GraphNode, Int>()
+
         fun register(node: GraphNode): Int {
             val name = node.properties["name"].asDisplayText()
-            return ids.getOrPut(NodeKey(node.label, name)) {
+
+            fun addNode(): Int {
                 nodes.add(Node(nodes.size, name, node.label, node.properties))
-                nodes.lastIndex
+                return nodes.lastIndex
+            }
+            return if (preserveNodeIdentity) {
+                identities.getOrPut(node, ::addNode)
+            } else {
+                ids.getOrPut(NodeKey(node.label, name), ::addNode)
             }
         }
-        val bySource = relationships.map { Edge(register(it.startNode), it.relation, register(it.endNode)) }
-            .distinct().groupBy { it.source }
+        val references = linkedMapOf<Edge, MutableSet<String>>()
+        relationships.forEach { relationship ->
+            val edge = Edge(register(relationship.startNode), relationship.relation, register(relationship.endNode))
+            val idsForEdge = references.getOrPut(edge) { linkedSetOf() }
+            listOf(relationship.startNode, relationship.endNode).forEach { node ->
+                val id = node.properties["chunk id"].asDisplayText()
+                if (id in chunks) idsForEdge.add(id)
+            }
+        }
+        chunkReferences = references
+        val bySource = references.keys.groupBy { it.source }
         outgoing = bySource.mapValues { (_, group) -> group.groupBy { it.target }.values.flatten() }
         edges = nodes.indices.flatMap { outgoing[it].orEmpty() }
         val byTarget = edges.groupBy { it.target }
         incident = nodes.indices.associateWith { (outgoing[it].orEmpty() + byTarget[it].orEmpty()).distinct() }
         relations = edges.map { it.relation }.distinct().sorted()
         keywordIndex =
-            nodes.withIndex().flatMap { (id, node) ->
-                node.text.lowercase(Locale.ROOT).split(WHITESPACE).filter { it.length > 2 }.distinct().map { it to id }
-            }.groupBy({ it.first }, { it.second })
+            nodes
+                .withIndex()
+                .flatMap { (id, node) ->
+                    node.text
+                        .lowercase(Locale.ROOT)
+                        .split(WHITESPACE)
+                        .filter { it.length > 2 }
+                        .distinct()
+                        .map { it to id }
+                }.groupBy({ it.first }, { it.second })
         val texts =
-            (nodes.flatMap { listOf(it.text, it.indexText) } +
-                edges.flatMap { listOf(tripleText(it), tripleIndexText(it)) } +
-                relations + chunks.values).distinct()
+            (
+                nodes.flatMap { listOf(it.text, it.indexText) } +
+                    edges.flatMap { listOf(tripleText(it), tripleIndexText(it)) } +
+                    relations + chunks.values
+            ).distinct()
         vectors = loadVectors(texts)
         normalizedVectors = vectors.mapValues { (_, vector) -> vector.normalized() }
     }
@@ -92,7 +125,12 @@ internal class PythonGraphSearch(
     ): Map<String, Any> {
         require(outputLimit >= 0) { "outputLimit must be non-negative" }
         if (topK == 0 || outputLimit == 0 || (nodes.isEmpty() && chunks.isEmpty())) return result(emptyList(), emptyList())
-        val query = embedder.embed(question)
+        val query =
+            try {
+                embedder.embed(question)
+            } catch (error: RemoteEmbeddingUnavailable) {
+                return (fallbackSearch ?: throw error)().search(question, keywords, nodeTypes, outputLimit)
+            }
         val normalizedQuery = query.normalized()
         val filteredNodes =
             if (nodeTypes.isEmpty()) {
@@ -110,11 +148,15 @@ internal class PythonGraphSearch(
             } else {
                 val topNodes = rank(filteredNodes, topK) { id -> similarity(normalizedQuery, nodes[id].indexText) }
                 val ids = topNodes.map { it.item }.ifEmpty { filteredNodes.take(topK) }.toSet()
-                edges.asSequence().filter { it.source in ids || it.target in ids }.take(topK).toList()
+                edges
+                    .asSequence()
+                    .filter { it.source in ids || it.target in ids }
+                    .take(topK)
+                    .toList()
             }
         val nodeHits = rerankNodeEdges(nodeCandidates, normalizedQuery, outputLimit)
         val tripleHits = if (recallPaths == 1) emptyList() else retrieveTripleEdges(normalizedQuery)
-        val selected = (tripleHits + nodeHits).sortedByDescending { it.score }.take(outputLimit)
+        val selected = (tripleHits + nodeHits).sortedByDescending { it.score }.distinctBy { it.item }.take(outputLimit)
         val chunkHits =
             if (filteredNodes.isEmpty()) {
                 val candidates = rank(chunks.keys, topK) { id -> dot(query, vectors[chunks.getValue(id)]) }
@@ -145,10 +187,14 @@ internal class PythonGraphSearch(
             if (cosine.isFinite()) (hit.score + cosine.coerceAtLeast(0.0)) / 2.0 else hit.score
         }.map { Hit(it.item.item, it.score) }
 
-    private fun retrieveNodeEdges(query: FloatArray, keywords: Set<String>): List<Edge> {
+    private fun retrieveNodeEdges(
+        query: FloatArray,
+        keywords: Set<String>,
+    ): List<Edge> {
         val seedCount = minOf(topK.toLong() * 3L, 50L).toInt()
-        val candidates = rank(nodes.indices, seedCount) { id -> similarity(query, nodes[id].indexText) }
-            .mapTo(linkedSetOf()) { it.item }
+        val candidates =
+            rank(nodes.indices, seedCount) { id -> similarity(query, nodes[id].indexText) }
+                .mapTo(linkedSetOf()) { it.item }
         val keywordCandidates = linkedSetOf<Int>()
         for (keyword in keywords) {
             keywordCandidates.addAll(keywordIndex[keyword].orEmpty().take(50))
@@ -170,11 +216,18 @@ internal class PythonGraphSearch(
         return selected.toList()
     }
 
-    private fun keywordPaths(seeds: List<Int>, keywords: Set<String>): Set<Edge> {
+    private fun keywordPaths(
+        seeds: List<Int>,
+        keywords: Set<String>,
+    ): Set<Edge> {
         if (keywords.isEmpty()) return emptySet()
         val found = linkedSetOf<Edge>()
         val visited = mutableSetOf<Int>()
-        fun visit(node: Int, path: List<Edge>) {
+
+        fun visit(
+            node: Int,
+            path: List<Edge>,
+        ) {
             if (!visited.add(node)) return
             val text = nodes[node].text.lowercase(Locale.ROOT)
             if (keywords.any { it in text }) found.addAll(path)
@@ -186,60 +239,44 @@ internal class PythonGraphSearch(
         return found
     }
 
-    private fun retrieveTripleEdges(query: FloatArray): List<Hit<Edge>> {
-        val candidates = linkedSetOf<Edge>()
-        val visited = mutableSetOf<Int>()
-        val queue = ArrayDeque<Pair<Int, Int>>()
-        rank(edges, topK) { similarity(query, tripleIndexText(it)) }.forEach { hit ->
-            candidates.add(hit.item)
-            queue.addLast(hit.item.source to 0)
-            queue.addLast(hit.item.target to 0)
-        }
-        while (queue.isNotEmpty()) {
-            val (node, depth) = queue.removeFirst()
-            if (!visited.add(node)) continue
-            candidates.addAll(incident[node].orEmpty())
-            if (depth < 3) {
-                outgoing[node].orEmpty().forEach { edge ->
-                    if (edge.target !in visited) queue.addLast(edge.target to depth + 1)
-                }
-            }
-        }
-        val searchLimit = minOf(candidates.size.toLong() * 2L, 50L).toInt()
-        return rank(edges, searchLimit, minScore = 0.1) { similarity(query, tripleIndexText(it)) }
-            .filter { it.item in candidates }.take(topK)
-    }
+    private fun retrieveTripleEdges(query: FloatArray): List<Hit<Edge>> =
+        rank(edges, minOf(topK, 50), minScore = 0.1) { similarity(query, tripleIndexText(it)) }
 
-    private fun result(triples: List<Hit<Edge>>, chunkHits: List<Hit<String>>): Map<String, Any> {
+    private fun result(
+        triples: List<Hit<Edge>>,
+        chunkHits: List<Hit<String>>,
+    ): Map<String, Any> {
         val ids = linkedSetOf<String>()
         chunkHits.forEach { ids.add(it.item) }
         triples.forEach { hit ->
-            listOf(nodes[hit.item.source].chunkId, nodes[hit.item.target].chunkId)
-                .filter { it in chunks }.forEach(ids::add)
+            ids.addAll(chunkReferences.getValue(hit.item))
         }
         return mapOf(
-            "triples" to triples.filterNot { it.item.relation in HIDDEN_RELATIONS }.map { hit ->
-                val (source, relation, target) = hit.item
-                "(${nodes[source].text} ${nodes[source].displayProperties}, $relation, " +
-                    "${nodes[target].text} ${nodes[target].displayProperties}) [score: ${formatScore(hit.score)}]"
-            },
+            "triples" to
+                triples.filterNot { it.item.relation in HIDDEN_RELATIONS }.map { hit ->
+                    val (source, relation, target) = hit.item
+                    "(${nodes[source].text} ${nodes[source].displayProperties}, $relation, " +
+                        "${nodes[target].text} ${nodes[target].displayProperties}) [score: ${formatScore(hit.score)}]"
+                },
             "chunk_ids" to ids.toList(),
             "chunk_contents" to ids.map(chunks::getValue),
-            "chunk_retrieval_results" to chunkHits.map { hit ->
-                val text = chunks.getValue(hit.item)
-                val end = text.offsetByCodePoints(0, minOf(200, text.codePointCount(0, text.length)))
-                "[Chunk ${hit.item}] ${text.substring(0, end)}... [score: ${formatScore(hit.score)}]"
-            },
+            "chunk_retrieval_results" to
+                chunkHits.map { hit ->
+                    val text = chunks.getValue(hit.item)
+                    val end = text.offsetByCodePoints(0, minOf(200, text.codePointCount(0, text.length)))
+                    "[Chunk ${hit.item}] ${text.substring(0, end)}... [score: ${formatScore(hit.score)}]"
+                },
         )
     }
 
-    private fun tripleText(edge: Edge): String =
-        "${nodes[edge.source].text} ${edge.relation} ${nodes[edge.target].text}"
+    private fun tripleText(edge: Edge): String = "${nodes[edge.source].text} ${edge.relation} ${nodes[edge.target].text}"
 
-    private fun tripleIndexText(edge: Edge): String =
-        "${nodes[edge.source].indexText},${edge.relation},${nodes[edge.target].indexText}"
+    private fun tripleIndexText(edge: Edge): String = "${nodes[edge.source].indexText},${edge.relation},${nodes[edge.target].indexText}"
 
-    private fun similarity(query: FloatArray, text: String): Double = dot(query, normalizedVectors[text])
+    private fun similarity(
+        query: FloatArray,
+        text: String,
+    ): Double = dot(query, normalizedVectors[text])
 
     private fun <T> rank(
         items: Iterable<T>,
@@ -284,7 +321,10 @@ internal class PythonGraphSearch(
             return if (norm == 0.0) this else FloatArray(size) { (this[it] / norm).toFloat() }
         }
 
-        fun dot(left: FloatArray, right: FloatArray?): Double =
+        fun dot(
+            left: FloatArray,
+            right: FloatArray?,
+        ): Double =
             if (right == null || left.size != right.size) {
                 Double.NEGATIVE_INFINITY
             } else {

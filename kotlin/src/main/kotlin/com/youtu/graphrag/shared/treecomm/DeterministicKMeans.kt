@@ -1,6 +1,9 @@
 package com.youtu.graphrag.shared.treecomm
 
-internal fun deterministicKMeans(points: Array<DoubleArray>, count: Int): IntArray {
+internal fun deterministicKMeans(
+    points: Array<DoubleArray>,
+    count: Int,
+): IntArray {
     var bestLabels = IntArray(points.size)
     var bestLoss = Double.POSITIVE_INFINITY
     val stride = (points.size + 4) / 5
@@ -46,25 +49,32 @@ internal fun deterministicKMeans(points: Array<DoubleArray>, count: Int): IntArr
     return bestLabels
 }
 
-private fun assignPoints(points: Array<DoubleArray>, centers: Array<DoubleArray>): Pair<IntArray, Double> {
+private fun assignPoints(
+    points: Array<DoubleArray>,
+    centers: Array<DoubleArray>,
+): Pair<IntArray, Double> {
     var loss = 0.0
-    val labels = IntArray(points.size) { index ->
-        var selected = 0
-        var distance = squaredDistance(points[index], centers[0])
-        for (center in 1 until centers.size) {
-            val candidate = squaredDistance(points[index], centers[center])
-            if (candidate < distance) {
-                selected = center
-                distance = candidate
+    val labels =
+        IntArray(points.size) { index ->
+            var selected = 0
+            var distance = squaredDistance(points[index], centers[0])
+            for (center in 1 until centers.size) {
+                val candidate = squaredDistance(points[index], centers[center])
+                if (candidate < distance) {
+                    selected = center
+                    distance = candidate
+                }
             }
+            loss += distance
+            selected
         }
-        loss += distance
-        selected
-    }
     return labels to loss
 }
 
-private fun squaredDistance(left: DoubleArray, right: DoubleArray): Double {
+private fun squaredDistance(
+    left: DoubleArray,
+    right: DoubleArray,
+): Double {
     var distance = 0.0
     for (index in left.indices) {
         val delta = left[index] - right[index]

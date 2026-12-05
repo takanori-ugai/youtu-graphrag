@@ -10,6 +10,20 @@ import kotlin.test.assertTrue
 
 class ConfigManagerTest {
     @Test
+    fun `latest retrieval filter spelling wins and legacy strategy is preserved`() {
+        val path = Files.createTempFile("graphrag-legacy-config", ".json")
+        Files.writeString(path, """{"retrieval":{"top_kfilter":8,"strategy":{"enabled":["lexical_chunk"]}}}""")
+        val config = ConfigManager(path.toString())
+
+        assertEquals("hybrid", config.retrieval.strategy.algorithm)
+        assertEquals(8, config.retrieval.topKFilter)
+        listOf("top_k_filter" to 5, "top_kfilter" to 12, "top_k_filter" to 20).forEach { (key, value) ->
+            config.overrideConfig(mapOf("retrieval" to mapOf(key to value)))
+            assertEquals(value, config.retrieval.topKFilter)
+        }
+    }
+
+    @Test
     fun `loads base config and key dataset contracts`() {
         val config = ConfigManager("config/base_config.json")
 

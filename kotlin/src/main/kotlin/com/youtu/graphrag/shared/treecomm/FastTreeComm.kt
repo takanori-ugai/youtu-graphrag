@@ -4,8 +4,8 @@ import com.fasterxml.jackson.databind.ObjectMapper
 import com.youtu.graphrag.shared.graph.GraphNode
 import com.youtu.graphrag.shared.graph.GraphRelationship
 import com.youtu.graphrag.shared.llm.LlmClient
-import com.youtu.graphrag.shared.llm.NoopLlmClient
 import com.youtu.graphrag.shared.llm.LlmOutputParser
+import com.youtu.graphrag.shared.llm.NoopLlmClient
 import com.youtu.graphrag.shared.retriever.MiniLmTextEmbedder
 import com.youtu.graphrag.shared.retriever.TextEmbedder
 import java.nio.FloatBuffer
@@ -60,8 +60,7 @@ class FastTreeComm(
     fun detectCommunities(
         relationships: List<GraphRelationship>,
         options: TreeCommOptions = TreeCommOptions(),
-    ): List<Map<String, Any>> =
-        findCommunities(relationships, options).map(GraphCommunity::asMap)
+    ): List<Map<String, Any>> = findCommunities(relationships, options).map(GraphCommunity::asMap)
 
     internal fun findCommunities(
         relationships: List<GraphRelationship>,
@@ -73,7 +72,15 @@ class FastTreeComm(
 
         fun key(node: GraphNode): NodeKey {
             val id = if (identifyByInstance) nodeIds.getOrPut(node) { nodeIds.size } else 0
-            val key = NodeKey(node.label, node.properties["name"]?.toString()?.trim().orEmpty(), id)
+            val key =
+                NodeKey(
+                    node.label,
+                    node.properties["name"]
+                        ?.toString()
+                        ?.trim()
+                        .orEmpty(),
+                    id,
+                )
             graphNodes.putIfAbsent(key, node)
             return key
         }
@@ -100,9 +107,14 @@ class FastTreeComm(
             } else {
                 val texts =
                     entities.map { node ->
-                        outgoing.getValue(node).entries.joinToString(" ") { (neighbor, relation) ->
-                            "${node.name} $relation ${neighbor.name}"
-                        }.ifBlank { node.name }
+                        outgoing
+                            .getValue(node)
+                            .entries
+                            .map { (neighbor, relation) ->
+                                "${node.name} $relation ${neighbor.name}"
+                            }.distinct()
+                            .joinToString(" ")
+                            .ifBlank { node.name }
                     }
                 val model = embedder ?: MiniLmTextEmbedder
                 require(embedder != null || options.embeddingModel in MINILM_MODEL_NAMES) {
@@ -190,12 +202,17 @@ class FastTreeComm(
         val clusterCount = minOf(max(2, nodes.size / 10), nodes.size / 2, 200, limit, distinctPoints)
         if (clusterCount <= 1) return listOf(nodes)
 
-        val data = Array(points.size) { index ->
-            val point = points[index]
-            DoubleArray(point.size) { dimension -> point[dimension].toDouble() }
-        }
+        val data =
+            Array(points.size) { index ->
+                val point = points[index]
+                DoubleArray(point.size) { dimension -> point[dimension].toDouble() }
+            }
         val labels = deterministicKMeans(data, clusterCount)
-        return nodes.withIndex().groupBy({ labels[it.index] }, { it.value }).values.toList()
+        return nodes
+            .withIndex()
+            .groupBy({ labels[it.index] }, { it.value })
+            .values
+            .toList()
     }
 
     private fun refine(
@@ -259,11 +276,12 @@ class FastTreeComm(
             total.indices.forEach { index -> total[index] += embedding[index] }
         }
         val maxDegree = members.maxOf { degrees.getValue(it) }
-        return members.sortedByDescending { node ->
-            val structural = degrees.getValue(node).toDouble() / maxDegree
-            val semantic = cosine(embeddings.getValue(node), total)
-            structuralWeight * structural + (1 - structuralWeight) * semantic
-        }.take(MAX_KEYWORDS)
+        return members
+            .sortedByDescending { node ->
+                val structural = degrees.getValue(node).toDouble() / maxDegree
+                val semantic = cosine(embeddings.getValue(node), total)
+                structuralWeight * structural + (1 - structuralWeight) * semantic
+            }.take(MAX_KEYWORDS)
     }
 
     private fun cosine(
@@ -310,15 +328,20 @@ class FastTreeComm(
                     """.trimIndent()
                 val results =
                     runCatching { LlmOutputParser.parseJsonValue(llmClient.complete(prompt)) as? List<*> }
-                        .getOrNull().orEmpty()
+                        .getOrNull()
+                        .orEmpty()
                 val ids = batch.map { it.id }.toSet()
                 results.filterIsInstance<Map<*, *>>().forEach { result ->
                     val id = result["id"]?.toString()?.toIntOrNull()
                     if (id != null && id in ids) {
                         val name = (result["name"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
                         val summary =
-                            (result["summary"] as? String)?.trim()?.takeIf { it.isNotEmpty() }
-                                ?.split(Regex("\\s+"))?.take(options.summaryMaxWords)?.joinToString(" ")
+                            (result["summary"] as? String)
+                                ?.trim()
+                                ?.takeIf { it.isNotEmpty() }
+                                ?.split(Regex("\\s+"))
+                                ?.take(options.summaryMaxWords)
+                                ?.joinToString(" ")
                         put(id, CommunityDescription(name, summary))
                     }
                 }

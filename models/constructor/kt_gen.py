@@ -1,5 +1,6 @@
 import base64
 import hashlib
+import fcntl
 import json
 import os
 import threading
@@ -297,7 +298,31 @@ class KTBuilder:
         try:
             prompt = self._get_construction_prompt(chunk)
             parsed = self._validate_and_parse_llm_response(prompt, self.extract_with_llm(prompt))
-            return parsed if isinstance(parsed, dict) else {}
+            if not isinstance(parsed, dict):
+                return {}
+            attributes = parsed.get("attributes")
+            entity_types = parsed.get("entity_types")
+            triples = parsed.get("triples")
+            new_types = parsed.get("new_schema_types")
+            if (
+                (attributes is not None and (
+                    not isinstance(attributes, dict)
+                    or any(not isinstance(values, list) or not all(isinstance(value, str) for value in values)
+                           for values in attributes.values())
+                ))
+                or (entity_types is not None and (
+                    not isinstance(entity_types, dict) or not all(isinstance(value, str) for value in entity_types.values())
+                ))
+                or (triples is not None and (
+                    not isinstance(triples, list)
+                    or any(not isinstance(triple, list) or len(triple) < 3
+                           or not all(isinstance(value, str) for value in triple[:3]) for triple in triples)
+                ))
+                or (new_types is not None and not isinstance(new_types, dict))
+            ):
+                logger.warning(f"Skipping malformed extraction in {self.dataset_name}")
+                return {}
+            return parsed
         except Exception as error:
             logger.warning(f"LLM extraction failed for a chunk in {self.dataset_name}: {error}")
             return {}
@@ -397,35 +422,39 @@ class KTBuilder:
         if not isinstance(new_schema_types, dict):
             return
         try:
-            current = self.load_schema(self.schema_path)
-            updated = False
-            proposals = {key.lower(): values for key, values in new_schema_types.items()}
-            for key in ("Nodes", "Relations", "Attributes"):
-                additions = proposals.get(key.lower(), [])
-                if isinstance(additions, str):
-                    additions = [additions]
-                if not isinstance(additions, list):
-                    continue
-                target = key.lower() if key not in current and key.lower() in current else key
-                existing = current.get(target)
-                existing = list(existing) if isinstance(existing, list) else []
-                for candidate in additions:
-                    if isinstance(candidate, str) and candidate.strip() and candidate.strip() not in existing:
-                        existing.append(candidate.strip())
-                        current[target] = existing
-                        updated = True
-            if updated:
-                directory = os.path.dirname(self.schema_path) or "."
-                os.makedirs(directory, exist_ok=True)
-                with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory, delete=False) as staged:
-                    try:
-                        json.dump(current, staged, ensure_ascii=False, indent=2)
-                        staged.close()
-                        os.replace(staged.name, self.schema_path)
-                    finally:
-                        if os.path.exists(staged.name):
-                            os.unlink(staged.name)
-                self.schema = current
+            schema_path = os.path.realpath(self.schema_path)
+            os.makedirs(os.path.dirname(schema_path), exist_ok=True)
+            with open(f"{schema_path}.lock", "a", encoding="utf-8") as lock_file:
+                fcntl.flock(lock_file, fcntl.LOCK_EX)
+                current = self.load_schema(schema_path)
+                updated = False
+                proposals = {key.lower(): values for key, values in new_schema_types.items()}
+                for key in ("Nodes", "Relations", "Attributes"):
+                    additions = proposals.get(key.lower(), [])
+                    if isinstance(additions, str):
+                        additions = [additions]
+                    if not isinstance(additions, list):
+                        continue
+                    target = key.lower() if key not in current and key.lower() in current else key
+                    existing = current.get(target)
+                    existing = list(existing) if isinstance(existing, list) else []
+                    for candidate in additions:
+                        if isinstance(candidate, str) and candidate.strip() and candidate.strip() not in existing:
+                            existing.append(candidate.strip())
+                            current[target] = existing
+                            updated = True
+                if updated:
+                    directory = os.path.dirname(schema_path)
+                    os.makedirs(directory, exist_ok=True)
+                    with tempfile.NamedTemporaryFile(mode="w", encoding="utf-8", dir=directory, delete=False) as staged:
+                        try:
+                            json.dump(current, staged, ensure_ascii=False, indent=2)
+                            staged.close()
+                            os.replace(staged.name, schema_path)
+                        finally:
+                            if os.path.exists(staged.name):
+                                os.unlink(staged.name)
+                    self.schema = current
         except Exception as error:
             logger.error(f"Failed to update schema for dataset {self.dataset_name}: {error}")
 

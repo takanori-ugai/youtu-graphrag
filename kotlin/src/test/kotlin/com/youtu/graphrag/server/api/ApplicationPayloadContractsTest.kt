@@ -19,17 +19,25 @@ class ApplicationPayloadContractsTest {
     fun `HTTP dataset operations accept omitted and default client IDs`() {
         val server = embeddedServer(Netty, host = "127.0.0.1", port = 0) { youtuGraphRagModule() }.start(wait = false)
         try {
-            val port = runBlocking { server.engine.resolvedConnectors().single().port }
+            val port =
+                runBlocking {
+                    server.engine
+                        .resolvedConnectors()
+                        .single()
+                        .port
+                }
             val client = HttpClient.newHttpClient()
-            val routes = listOf(
-                "/api/construct-graph" to """{"dataset_name":"invalid.name"}""",
-                "/api/ask-question" to """{"dataset_name":"invalid.name","question":"Question"}""",
-                "/api/datasets/invalid.name/reconstruct" to "{}",
-            )
+            val routes =
+                listOf(
+                    "/api/construct-graph" to """{"dataset_name":"invalid.name"}""",
+                    "/api/ask-question" to """{"dataset_name":"invalid.name","question":"Question"}""",
+                    "/api/datasets/invalid.name/reconstruct" to "{}",
+                )
             for ((path, body) in routes) {
                 for (query in listOf("", "?client_id=default")) {
                     val request =
-                        HttpRequest.newBuilder(URI.create("http://127.0.0.1:$port$path$query"))
+                        HttpRequest
+                            .newBuilder(URI.create("http://127.0.0.1:$port$path$query"))
                             .header("Content-Type", "application/json")
                             .POST(HttpRequest.BodyPublishers.ofString(body))
                             .build()

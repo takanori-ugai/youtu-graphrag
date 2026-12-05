@@ -73,6 +73,7 @@ class ConfigManager(
                 jsonMapper.readValue(stream, object : TypeReference<MutableMap<String, Any?>>() {})
             }
 
+        normalizeRetrieval(rawConfig, migrate = true)
         parseConfig()
         validateConfig()
 
@@ -117,7 +118,9 @@ class ConfigManager(
     }
 
     fun overrideConfig(overrides: Map<String, Any?>) {
-        deepMerge(rawConfig, overrides)
+        val normalized = overrides.toMutableMap()
+        normalizeRetrieval(normalized, migrate = false)
+        deepMerge(rawConfig, normalized)
         parseConfig()
         validateConfig()
     }
@@ -127,7 +130,15 @@ class ConfigManager(
         require(path.toString().endsWith(".json")) {
             "Only JSON configuration files are supported: $path"
         }
-        writeAtomically(path) { staged ->
+        writeAtomically(
+            if (java.nio.file.Files
+                    .isSymbolicLink(path)
+            ) {
+                path.toRealPath()
+            } else {
+                path
+            },
+        ) { staged ->
             jsonMapper.writerWithDefaultPrettyPrinter().writeValue(staged.toFile(), rawConfig)
         }
     }
@@ -217,6 +228,20 @@ class ConfigManager(
         require(treeComm.summaryMaxWords > 0) {
             "summary_max_words must be positive"
         }
+    }
+
+    private fun normalizeRetrieval(
+        config: MutableMap<String, Any?>,
+        migrate: Boolean,
+    ) {
+        val retrieval = (config["retrieval"] as? Map<*, *>)?.let(::toStringAnyMap) ?: return
+        val normalized = linkedMapOf<String, Any?>()
+        retrieval.forEach { (key, value) -> normalized[if (key == "top_kfilter") "top_k_filter" else key] = value }
+        val strategy = (normalized["strategy"] as? Map<*, *>)?.let(::toStringAnyMap).orEmpty()
+        if (migrate && "algorithm" !in strategy && ("enabled" in strategy || "weights" in strategy)) {
+            normalized["strategy"] = strategy + ("algorithm" to "hybrid")
+        }
+        config["retrieval"] = normalized
     }
 
     private fun deepMerge(

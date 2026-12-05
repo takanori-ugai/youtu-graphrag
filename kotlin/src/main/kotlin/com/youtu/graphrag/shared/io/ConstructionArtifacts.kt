@@ -8,6 +8,17 @@ import kotlin.io.path.isDirectory
 import kotlin.io.path.listDirectoryEntries
 import kotlin.io.path.name
 
+internal fun constructionChunkPath(
+    defaultGraph: Path,
+    defaultChunks: Path,
+    graph: Path,
+): Path =
+    if (defaultGraph.toFile().canonicalFile == graph.toFile().canonicalFile) {
+        defaultChunks
+    } else {
+        graph.resolveSibling("${graph.fileName}.chunks.txt")
+    }
+
 internal fun pruneConstructionArtifacts(
     dataset: String,
     graphFile: Path,
@@ -22,13 +33,17 @@ internal fun pruneConstructionArtifacts(
 ) {
     val prefix = "${dataset}_"
     val datasetNames =
-        (configuredDatasets + graphsDir.entries().mapNotNull {
-            it.name.takeIf { name -> name.endsWith("_new.json") }?.removeSuffix("_new.json")
-        } + uploadedDir.entries().filter { it.resolve("corpus.json").exists() }.map { it.name }) - dataset
-    fun isOtherDataset(name: String): Boolean =
-        datasetNames.any { other -> name == "$other.txt" || name.startsWith("${other}_") }
+        (
+            configuredDatasets +
+                graphsDir.entries().mapNotNull {
+                    it.name.takeIf { name -> name.endsWith("_new.json") }?.removeSuffix("_new.json")
+                } + uploadedDir.entries().filter { it.resolve("corpus.json").exists() }.map { it.name }
+        ) - dataset
 
-    val preserved = (configuredGraphs + graphFile + chunkFile).map { it.toAbsolutePath().normalize() }.toSet()
+    fun isOtherDataset(name: String): Boolean = datasetNames.any { other -> name == "$other.txt" || name.startsWith("${other}_") }
+
+    val configuredChunks = configuredGraphs.map { it.resolveSibling("${it.fileName}.chunks.txt") }
+    val preserved = (configuredGraphs + configuredChunks + graphFile + chunkFile).map { it.toAbsolutePath().normalize() }.toSet()
     withArtifactLock(cache) { deleteArtifactTree(cache) }
     for (entry in logsDir.entries()) {
         if (entry.name.startsWith(prefix) && entry.name.endsWith(".log") && !isOtherDataset(entry.name)) {
@@ -39,7 +54,7 @@ internal fun pruneConstructionArtifacts(
         if (entry.name.startsWith(prefix) &&
             !entry.name.endsWith("_new.json") &&
             !isOtherDataset(entry.name) &&
-            entry.toAbsolutePath().normalize() !in preserved
+            preserved.none { it.startsWith(entry.toAbsolutePath().normalize()) }
         ) {
             deleteArtifactTree(entry)
         }

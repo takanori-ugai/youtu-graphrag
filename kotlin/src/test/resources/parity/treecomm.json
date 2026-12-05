@@ -1,0 +1,6 @@
+{
+  "nodes": {"A": ["entity", "A"], "B": ["entity", "B"], "C": ["entity", "C"], "D": ["entity", "D"], "E": ["entity", "E"], "F": ["entity", "F"], "G": ["entity", "G"], "H": ["entity", "H"], "blue1": ["attribute", "blue"], "blue2": ["attribute", "blue"]},
+  "edges": [["A", "links_to", "E"], ["B", "links_to", "F"], ["C", "links_to", "G"], ["D", "links_to", "H"], ["A", "has_attribute", "blue1"], ["A", "has_attribute", "blue2"]],
+  "vectors": {"A links_to E A has_attribute blue": [1, 0], "B links_to F": [1, 0.01], "C links_to G": [1, 0.2], "D links_to H": [1, 0.21], "E": [-1, 0], "F": [-1, 0.01], "G": [-1, 0.2], "H": [-1, 0.21]},
+  "cases": [{"threshold": 0.5, "limit": 5, "partition": [["A", "B", "C", "D"], ["E", "F", "G", "H"]]}, {"threshold": 1.0, "limit": 5, "partition": [["A", "B"], ["C", "D"], ["E", "F"], ["G", "H"]]}, {"threshold": 1.0, "limit": 2, "partition": [["A", "B", "C", "D"], ["E", "F", "G", "H"]]}]
+}

@@ -29,7 +29,19 @@ def deterministic_kmeans(points, count):
     """Use the same center initialization and assignment order as the JVM port."""
     best_labels, best_loss = None, float("inf")
     stride = (len(points) + 4) // 5
-    rows = np.arange(len(points))
+    def assign(centers, measure_loss=False):
+        labels = np.empty(len(points), dtype=np.intp)
+        loss = 0.0
+        batch_size = max(1, min(1024, 1_000_000 // len(centers)))
+        for start in range(0, len(points), batch_size):
+            distances = cdist(points[start:start + batch_size], centers, "sqeuclidean")
+            closest = distances.argmin(axis=1)
+            labels[start:start + len(closest)] = closest
+            if measure_loss:
+                for distance in distances[np.arange(len(closest)), closest]:
+                    loss += float(distance)
+        return labels, loss
+
     for attempt in range(5):
         seeds = [(42 + attempt * stride) % len(points)]
         nearest = cdist(points, points[seeds], "sqeuclidean")[:, 0]
@@ -40,8 +52,7 @@ def deterministic_kmeans(points, count):
         centers = points[seeds].copy()
         previous = None
         for _ in range(300):
-            distances = cdist(points, centers, "sqeuclidean")
-            labels = distances.argmin(axis=1)
+            labels, _ = assign(centers)
             if previous is not None and np.array_equal(previous, labels):
                 break
             previous = labels
@@ -51,9 +62,7 @@ def deterministic_kmeans(points, count):
             active = sizes > 0
             centers[active] = sums[active] / sizes[active, None]
 
-        distances = cdist(points, centers, "sqeuclidean")
-        labels = distances.argmin(axis=1)
-        loss = sum(distances[rows, labels].tolist())
+        labels, loss = assign(centers, measure_loss=True)
         if loss < best_loss:
             best_labels, best_loss = labels, loss
     return best_labels
@@ -338,7 +347,7 @@ class FastTreeComm:
                         properties={
                             "name": comm_name,
                             "description": comm_summary,
-                            "community_id": f"community_{comm_id + 1}",
+                            "community_id": f"community_{comm_id + 1 if isinstance(comm_id, (int, np.integer)) else comm_id}",
                             "node_count": str(len(members)),
                             "edge_count": str(edge_count),
                             "members": member_names

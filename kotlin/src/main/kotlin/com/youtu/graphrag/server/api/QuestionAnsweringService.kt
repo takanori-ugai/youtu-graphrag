@@ -4,6 +4,7 @@ import com.youtu.graphrag.server.api.contracts.QuestionResponse
 import com.youtu.graphrag.server.api.contracts.ReasoningStep
 import com.youtu.graphrag.shared.config.ConfigManager
 import com.youtu.graphrag.shared.decomposer.GraphQ
+import com.youtu.graphrag.shared.io.constructionChunkPath
 import com.youtu.graphrag.shared.llm.LlmClient
 import com.youtu.graphrag.shared.llm.LlmClientFactory
 import com.youtu.graphrag.shared.retriever.IrcotPromptSource
@@ -40,6 +41,7 @@ internal data class PreparedQaDataset(
     val schemaPath: Path,
     val graphq: GraphQ,
     val retriever: KTRetriever,
+    val evidenceDataset: String? = null,
 )
 
 private data class SubQuestionRetrieval(
@@ -97,12 +99,17 @@ class QuestionAnsweringService(
                 } else {
                     resolveGraphPathWithDemoFallback(safeDatasetName)
                 } ?: throw GraphArtifactNotFoundException("Graph not found. Please construct graph first.")
+            val defaultGraph = resolvePath("${config.output.graphsDir}/${safeDatasetName}_new.json")
+            val evidenceDataset = if (configuredGraph == null && graphPath != defaultGraph) "demo" else safeDatasetName
             val schemaPath =
                 cliDataset?.schemaPath?.takeIf { it.isNotBlank() }?.let(::resolvePath)
-                    ?: resolveSchemaPath(safeDatasetName)
+                    ?: resolveSchemaPath(evidenceDataset)
+            val defaultChunks = resolvePath("${config.output.chunksDir}/$evidenceDataset.txt")
+            val customChunks = constructionChunkPath(defaultGraph, defaultChunks, graphPath)
+            val chunkPath = if (configuredGraph != null) customChunks else defaultChunks
             val retriever =
                 KTRetriever.createAndBuild(
-                    datasetName = safeDatasetName,
+                    datasetName = evidenceDataset,
                     graphPath = graphPath.toAbsolutePath().toString(),
                     recallPaths = config.retrieval.recallPaths,
                     schemaPath = schemaPath.toAbsolutePath().toString(),
@@ -110,11 +117,13 @@ class QuestionAnsweringService(
                     mode = if (ircotPromptSource == IrcotPromptSource.BACKEND) "agent" else config.triggers.mode,
                     config = config,
                     rootDir = rootDir,
+                    chunkPathOverride = chunkPath,
                 )
             PreparedQaDataset(
                 schemaPath.toAbsolutePath(),
                 GraphQ(safeDatasetName, config, llmClient = llmClient),
                 retriever,
+                evidenceDataset.takeIf { it != safeDatasetName },
             )
         }
 
@@ -168,9 +177,12 @@ class QuestionAnsweringService(
             mergeChunkEvidence(chunkById, retrieval.chunkIds, retrieval.chunkContents)
             val chunkPreview =
                 if (isBackend) {
-                    chunkById.entries.asSequence()
+                    chunkById.entries
+                        .asSequence()
                         .filterNot { (id, content) -> content == missingChunkContent(id) }
-                        .take(3).map { it.value }.toList()
+                        .take(3)
+                        .map { it.value }
+                        .toList()
                 } else {
                     retrieval.chunkIds.mapNotNull(chunkById::get).take(3)
                 }
@@ -300,6 +312,7 @@ class QuestionAnsweringService(
                             generateAnswerWithFallback(
                                 prompt = ircotPrompt,
                                 fallback = if (isBackend) "" else heuristicFallback,
+                                maxAttempts = if (isBackend) 1 else 20,
                             )
                     }
 
@@ -364,6 +377,7 @@ class QuestionAnsweringService(
                     retrievalResults = additionalRetrieval,
                     tripleEntriesByRaw = tripleEntriesByRaw,
                     chunkById = chunkById,
+                    prioritizeCurrent = isBackend,
                 )
             }
         }
@@ -391,6 +405,7 @@ class QuestionAnsweringService(
             answer = finalAnswer,
             subQuestions = subQuestions,
             retrievedTriples = finalTriples,
+            evidenceDataset = dataset.evidenceDataset,
             retrievedChunks = formatEvidenceChunks(finalChunks),
             reasoningSteps = reasoningSteps,
             visualizationData =
@@ -406,9 +421,9 @@ class QuestionAnsweringService(
     private suspend fun generateAnswerWithFallback(
         prompt: String,
         fallback: String,
+        maxAttempts: Int = 20,
     ): String {
-        val maxRetries = 20
-        repeat(maxRetries) {
+        repeat(maxAttempts) {
             val response =
                 try {
                     withContext(Dispatchers.IO) { llmClient.complete(prompt) }.trim()
@@ -562,6 +577,7 @@ class QuestionAnsweringService(
         retrievalResults: Map<String, Any>,
         tripleEntriesByRaw: MutableMap<String, String>,
         chunkById: MutableMap<String, String>,
+        prioritizeCurrent: Boolean,
     ) {
         val triples = parseStringList(retrievalResults["triples"])
         val triplesFormatted = parseStringList(retrievalResults["triples_formatted"]).ifEmpty { triples }
@@ -569,6 +585,19 @@ class QuestionAnsweringService(
         val chunkContents =
             readChunkEvidence(chunkIds, retrievalResults["chunk_contents_by_id"] ?: retrievalResults["chunk_contents"])
 
+        if (prioritizeCurrent) {
+            val previousTriples = tripleEntriesByRaw.toMap()
+            val previousChunks = chunkById.toMap()
+            tripleEntriesByRaw.clear()
+            chunkById.clear()
+            zipTripleEntries(triples, triplesFormatted).forEach { entry ->
+                tripleEntriesByRaw.putIfAbsent(entry.raw, entry.formatted)
+            }
+            mergeChunkEvidence(chunkById, chunkIds, chunkContents)
+            previousTriples.forEach { (key, value) -> tripleEntriesByRaw.putIfAbsent(key, value) }
+            previousChunks.forEach { (key, value) -> chunkById.putIfAbsent(key, value) }
+            return
+        }
         zipTripleEntries(triples, triplesFormatted).forEach { entry ->
             tripleEntriesByRaw.putIfAbsent(entry.raw, entry.formatted)
         }
@@ -612,8 +641,10 @@ class QuestionAnsweringService(
             chunks
         }
 
-    private fun withInitialFallback(triples: List<String>, noInitialEvidence: Boolean): List<String> =
-        if (noInitialEvidence) listOf(NO_RELEVANT_TRIPLES) + triples else triples
+    private fun withInitialFallback(
+        triples: List<String>,
+        noInitialEvidence: Boolean,
+    ): List<String> = if (noInitialEvidence && triples.isEmpty()) listOf(NO_RELEVANT_TRIPLES) else triples
 
     private fun buildFollowUpQuery(
         originalQuestion: String,
@@ -830,8 +861,14 @@ class QuestionAnsweringService(
             var depth = 0
             for (index in 1 until body.lastIndex) {
                 when (body[index]) {
-                    '[', '(', '{' -> depth++
-                    ']', ')', '}' -> depth--
+                    '[', '(', '{' -> {
+                        depth++
+                    }
+
+                    ']', ')', '}' -> {
+                        depth--
+                    }
+
                     ',' -> {
                         if (depth == 0) {
                             fields.add(body.substring(start, index).trim())
@@ -940,14 +977,25 @@ internal fun <T> rerankCliEvidence(
     text: (T) -> String,
 ): List<T> {
     if (evidence.size <= rerankAbove) return evidence
-    val keywords = question.lowercase(Locale.ROOT).split(Regex("(?U)\\s+")).filter { it.isNotEmpty() }.toSet()
-    return evidence.map { item ->
-        val content = text(item).lowercase(Locale.ROOT)
-        item to keywords.count { it in content }
-    }.sortedByDescending { it.second }.take(topLimit).map { it.first }
+    val keywords =
+        question
+            .lowercase(Locale.ROOT)
+            .split(Regex("(?U)\\s+"))
+            .filter { it.isNotEmpty() }
+            .toSet()
+    return evidence
+        .map { item ->
+            val content = text(item).lowercase(Locale.ROOT)
+            item to keywords.count { it in content }
+        }.sortedByDescending { it.second }
+        .take(topLimit)
+        .map { it.first }
 }
 
-internal fun readChunkEvidence(ids: List<String>, raw: Any?): Map<String, String> =
+internal fun readChunkEvidence(
+    ids: List<String>,
+    raw: Any?,
+): Map<String, String> =
     buildMap {
         ids.forEachIndexed { index, id ->
             val content =
@@ -973,5 +1021,4 @@ internal fun mergeChunkEvidence(
 
 private fun missingChunkContent(id: String): String = "[Missing content for chunk $id]"
 
-private fun String.takeCodePoints(limit: Int): String =
-    substring(0, offsetByCodePoints(0, minOf(limit, codePointCount(0, length))))
+private fun String.takeCodePoints(limit: Int): String = substring(0, offsetByCodePoints(0, minOf(limit, codePointCount(0, length))))

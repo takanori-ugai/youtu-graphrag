@@ -3,9 +3,9 @@ package com.youtu.graphrag.shared.retriever
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.module.kotlin.registerKotlinModule
 import com.youtu.graphrag.shared.config.ConfigManager
-import io.github.oshai.kotlinlogging.KotlinLogging
 import dev.langchain4j.data.segment.TextSegment
 import dev.langchain4j.model.embedding.onnx.allminilml6v2.AllMiniLmL6V2EmbeddingModel
+import io.github.oshai.kotlinlogging.KotlinLogging
 import java.net.URI
 import java.net.http.HttpClient
 import java.net.http.HttpRequest
@@ -17,7 +17,7 @@ class OpenAiTextEmbedder(
     private val baseUrl: String,
     private val apiKey: String,
     override val dimensions: Int,
-    private val fallback: TextEmbedder,
+    internal val fallback: TextEmbedder,
     private val timeout: Duration = Duration.ofSeconds(30),
     private val httpClient: HttpClient = HttpClient.newBuilder().connectTimeout(Duration.ofSeconds(10)).build(),
     private val objectMapper: ObjectMapper = ObjectMapper().registerKotlinModule(),
@@ -25,7 +25,15 @@ class OpenAiTextEmbedder(
     private val logger = KotlinLogging.logger {}
     override val modelTag: String = "openai:$modelName:$dimensions@${baseUrl.trimEnd('/')}"
 
-    override fun embed(text: String): FloatArray {
+    override fun embed(text: String): FloatArray =
+        try {
+            embedRemote(text)
+        } catch (error: RemoteEmbeddingUnavailable) {
+            logger.warn(error) { "OpenAI-compatible embedding request failed. Falling back to hash embedder." }
+            fallback.embed(text)
+        }
+
+    internal fun embedRemote(text: String): FloatArray {
         if (text.isBlank()) {
             return FloatArray(dimensions)
         }
@@ -53,10 +61,19 @@ class OpenAiTextEmbedder(
             }
             parseEmbedding(response.body())
         }.getOrElse { error ->
-            logger.warn(error) { "OpenAI-compatible embedding request failed. Falling back to hash embedder." }
-            fallback.embed(text)
+            if (error is InterruptedException || error is java.util.concurrent.CancellationException) throw error
+            if (error !is Exception) throw error
+            throw RemoteEmbeddingUnavailable(error)
         }
     }
+
+    internal fun strictEmbedder(): TextEmbedder =
+        object : TextEmbedder {
+            override val dimensions = this@OpenAiTextEmbedder.dimensions
+            override val modelTag = "${this@OpenAiTextEmbedder.modelTag}:remote-only"
+
+            override fun embed(text: String): FloatArray = embedRemote(text)
+        }
 
     private fun parseEmbedding(responseBody: String): FloatArray {
         val root = objectMapper.readTree(responseBody)
@@ -96,6 +113,10 @@ class OpenAiTextEmbedder(
     }
 }
 
+internal class RemoteEmbeddingUnavailable(
+    cause: Exception,
+) : RuntimeException(cause)
+
 internal object MiniLmTextEmbedder : TextEmbedder {
     private val embeddingModel by lazy { AllMiniLmL6V2EmbeddingModel() }
     override val dimensions = 384
@@ -123,8 +144,9 @@ object RetrieverEmbedderFactory {
         config: ConfigManager,
         env: Map<String, String> = System.getenv(),
         defaultModelName: String = config.embeddings.modelName,
+        explicitModelName: String? = null,
     ): TextEmbedder {
-        val modelName = env.firstNonBlank("EMBEDDING_MODEL") ?: defaultModelName
+        val modelName = explicitModelName ?: env.firstNonBlank("EMBEDDING_MODEL") ?: defaultModelName
         val dimensions =
             env.firstNonBlank("EMBEDDING_DIMENSIONS")?.toIntOrNull()?.coerceAtLeast(1)
                 ?: config.embeddings.dimensions.coerceAtLeast(1)
@@ -141,9 +163,13 @@ object RetrieverEmbedderFactory {
 
             "openai",
             "openai_compatible",
-            -> createOpenAiEmbedder(config, env, modelName, dimensions, fallback)
+            -> {
+                createOpenAiEmbedder(config, env, modelName, dimensions, fallback)
+            }
 
-            else -> fallback
+            else -> {
+                fallback
+            }
         }
     }
 

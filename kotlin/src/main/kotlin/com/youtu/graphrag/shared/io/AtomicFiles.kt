@@ -1,19 +1,53 @@
 package com.youtu.graphrag.shared.io
 
+import io.github.oshai.kotlinlogging.KotlinLogging
+import java.nio.channels.FileChannel
 import java.nio.file.AtomicMoveNotSupportedException
 import java.nio.file.Files
 import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
+import java.nio.file.StandardOpenOption
+import java.nio.file.attribute.PosixFileAttributeView
+
+private val logger = KotlinLogging.logger {}
 
 private val artifactLocks = Array(64) { Any() }
 
-internal fun <T> withArtifactLock(path: Path, action: () -> T): T {
-    val hash = path.toAbsolutePath().normalize().hashCode()
-    return synchronized(artifactLocks[Math.floorMod(hash, artifactLocks.size)], action)
+internal fun <T> withArtifactLock(
+    path: Path,
+    shared: Boolean = false,
+    action: () -> T,
+): T {
+    val absolute = path.toAbsolutePath().normalize()
+    val target =
+        absolute.parent
+            .toFile()
+            .canonicalFile
+            .toPath()
+            .resolve(absolute.fileName)
+    val lockFile = target.resolveSibling(".${target.fileName}.graphrag.lock")
+    return synchronized(artifactLocks[Math.floorMod(target.hashCode(), artifactLocks.size)]) {
+        Files.createDirectories(lockFile.parent)
+        if (shared) {
+            if (!Files.exists(lockFile)) {
+                FileChannel.open(lockFile, StandardOpenOption.CREATE, StandardOpenOption.WRITE).close()
+            }
+            FileChannel.open(lockFile, StandardOpenOption.READ).use { channel ->
+                channel.lock(0L, Long.MAX_VALUE, true).use { action() }
+            }
+        } else {
+            FileChannel.open(lockFile, StandardOpenOption.CREATE, StandardOpenOption.WRITE).use { channel ->
+                channel.lock().use { action() }
+            }
+        }
+    }
 }
 
-internal fun <T> withStagedFile(target: Path, action: (Path) -> T): T {
+internal fun <T> withStagedFile(
+    target: Path,
+    action: (Path) -> T,
+): T {
     val directory = target.toAbsolutePath().parent
     Files.createDirectories(directory)
     require(!Files.isDirectory(target, LinkOption.NOFOLLOW_LINKS)) { "Output path is a directory: $target" }
@@ -21,24 +55,43 @@ internal fun <T> withStagedFile(target: Path, action: (Path) -> T): T {
     try {
         return action(staged)
     } finally {
-        Files.deleteIfExists(staged)
+        deleteTemporaryFile(staged)
     }
 }
 
-internal fun writeAtomically(target: Path, write: (Path) -> Unit) {
+internal fun writeAtomically(
+    target: Path,
+    write: (Path) -> Unit,
+) {
     withStagedFile(target) { staged ->
         write(staged)
+        preservePermissions(staged, target)
         moveReplacing(staged, target)
     }
 }
 
 /** Publish two already-written files, restoring the first target if the second move fails. */
-internal fun publishFilePair(firstStaged: Path, firstTarget: Path, secondStaged: Path, secondTarget: Path) {
+internal fun publishFilePair(
+    firstStaged: Path,
+    firstTarget: Path,
+    secondStaged: Path,
+    secondTarget: Path,
+) {
     val backup = Files.createTempFile(firstTarget.toAbsolutePath().parent, ".graphrag-backup-", ".tmp")
     var keepBackup = false
     try {
         val hadFirst = Files.exists(firstTarget, LinkOption.NOFOLLOW_LINKS)
-        if (hadFirst) Files.copy(firstTarget, backup, StandardCopyOption.REPLACE_EXISTING, LinkOption.NOFOLLOW_LINKS)
+        if (hadFirst) {
+            Files.copy(
+                firstTarget,
+                backup,
+                StandardCopyOption.REPLACE_EXISTING,
+                StandardCopyOption.COPY_ATTRIBUTES,
+                LinkOption.NOFOLLOW_LINKS,
+            )
+        }
+        preservePermissions(firstStaged, firstTarget)
+        preservePermissions(secondStaged, secondTarget)
         moveReplacing(firstStaged, firstTarget)
         try {
             moveReplacing(secondStaged, secondTarget)
@@ -53,11 +106,31 @@ internal fun publishFilePair(firstStaged: Path, firstTarget: Path, secondStaged:
             throw error
         }
     } finally {
-        if (!keepBackup) Files.deleteIfExists(backup)
+        if (!keepBackup) deleteTemporaryFile(backup)
     }
 }
 
-private fun moveReplacing(source: Path, target: Path) {
+private fun deleteTemporaryFile(path: Path) {
+    try {
+        Files.deleteIfExists(path)
+    } catch (error: Exception) {
+        logger.warn(error) { "Failed to remove temporary artifact '$path'" }
+    }
+}
+
+private fun preservePermissions(
+    staged: Path,
+    target: Path,
+) {
+    if (!Files.isRegularFile(target, LinkOption.NOFOLLOW_LINKS)) return
+    val view = Files.getFileAttributeView(target, PosixFileAttributeView::class.java, LinkOption.NOFOLLOW_LINKS)
+    if (view != null) Files.setPosixFilePermissions(staged, view.readAttributes().permissions())
+}
+
+private fun moveReplacing(
+    source: Path,
+    target: Path,
+) {
     try {
         Files.move(source, target, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING)
     } catch (_: AtomicMoveNotSupportedException) {

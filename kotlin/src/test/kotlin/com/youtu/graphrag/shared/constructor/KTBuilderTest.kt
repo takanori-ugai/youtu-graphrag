@@ -15,10 +15,44 @@ import kotlin.io.path.readText
 import kotlin.io.path.writeText
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 
 class KTBuilderTest {
     private val mapper = ObjectMapper().registerKotlinModule()
+
+    @Test
+    fun `failed extraction preserves published graph and chunks`() {
+        val root = Files.createTempDirectory("graphrag-failed-extraction")
+        val corpus = root.resolve("corpus.json").also { it.writeText("""["An existing corpus"]""") }
+        val config = createTestConfig(root, "noagent")
+        val graph =
+            root.resolve("output/graphs/demo_new.json").also {
+                it.parent.createDirectories()
+                it.writeText("old graph")
+            }
+        val chunks =
+            root.resolve("output/chunks/demo.txt").also {
+                it.parent.createDirectories()
+                it.writeText("old chunks")
+            }
+        val builder =
+            KTBuilder(
+                datasetName = "demo",
+                schemaPath = root.resolve("schema.json").pathString,
+                mode = "noagent",
+                config = config,
+                rootDir = root,
+                llmClient =
+                    object : LlmClient {
+                        override fun complete(prompt: String): String = error("provider unavailable")
+                    },
+            )
+
+        assertFailsWith<IllegalStateException> { builder.buildKnowledgeGraph(corpus.pathString) }
+        assertEquals("old graph", graph.readText())
+        assertEquals("old chunks", chunks.readText())
+    }
 
     @Test
     fun `buildKnowledgeGraph maps llm extraction payload into graph relationships`() {
@@ -428,9 +462,10 @@ class KTBuilderTest {
                 datasetName = "demo",
                 schemaPath = root.resolve("schema.json").pathString,
                 mode = "noagent",
-                config = createTestConfig(root, "noagent").apply {
-                    overrideConfig(mapOf("construction" to mapOf("max_workers" to 1)))
-                },
+                config =
+                    createTestConfig(root, "noagent").apply {
+                        overrideConfig(mapOf("construction" to mapOf("max_workers" to 1)))
+                    },
                 rootDir = root,
                 llmClient =
                     object : LlmClient {
@@ -459,9 +494,10 @@ class KTBuilderTest {
                 datasetName = "demo",
                 schemaPath = schema.pathString,
                 mode = "agent",
-                config = createTestConfig(root, "agent").apply {
-                    overrideConfig(mapOf("construction" to mapOf("max_workers" to 2)))
-                },
+                config =
+                    createTestConfig(root, "agent").apply {
+                        overrideConfig(mapOf("construction" to mapOf("max_workers" to 2)))
+                    },
                 rootDir = root,
                 llmClient =
                     object : LlmClient {
@@ -475,7 +511,12 @@ class KTBuilderTest {
 
         builder.buildKnowledgeGraph(corpus.pathString)
 
-        val nodes = mapper.readTree(schema.toFile()).path("Nodes").map { it.asText() }.toSet()
+        val nodes =
+            mapper
+                .readTree(schema.toFile())
+                .path("Nodes")
+                .map { it.asText() }
+                .toSet()
         assertEquals(setOf("existing", "first", "second"), nodes)
         assertEquals(listOf("existing", "first", "second"), mapper.readTree(schema.toFile()).path("Nodes").map { it.asText() })
         val chunks = root.resolve("output/chunks/demo.txt").readText()
@@ -488,9 +529,11 @@ class KTBuilderTest {
         val root = Files.createTempDirectory("ktbuilder-input-order")
         val corpus = root.resolve("corpus.json").also { it.writeText("""["First input","Second input"]""") }
         val schema = root.resolve("schema.json")
-        val config = createTestConfig(root, "noagent").apply {
-            overrideConfig(mapOf("construction" to mapOf("max_workers" to 2, "tree_comm" to mapOf("enable_summary" to false))))
-        }
+        val config =
+            createTestConfig(root, "noagent").apply {
+                overrideConfig(mapOf("construction" to mapOf("max_workers" to 2, "tree_comm" to mapOf("enable_summary" to false))))
+            }
+        val secondCompleted = CountDownLatch(1)
         val graph =
             KTBuilder(
                 datasetName = "demo",
@@ -500,20 +543,41 @@ class KTBuilderTest {
                 rootDir = root,
                 llmClient =
                     object : LlmClient {
-                        private val secondReady = CountDownLatch(1)
-
                         override fun complete(prompt: String): String =
                             if ("First input" in prompt) {
-                                check(secondReady.await(5, TimeUnit.SECONDS))
+                                check(secondCompleted.await(5, TimeUnit.SECONDS))
                                 """{"triples":[["Alice","leads","Acme"]]}"""
                             } else {
-                                secondReady.countDown()
                                 """{"triples":[["Alice","visits","Tokyo"]]}"""
                             }
                     },
-            ).buildKnowledgeGraph(corpus.pathString)
+            ).apply {
+                extractionExecutorFactory = { workers ->
+                    object : java.util.concurrent.ThreadPoolExecutor(
+                        workers,
+                        workers,
+                        0L,
+                        TimeUnit.MILLISECONDS,
+                        java.util.concurrent.LinkedBlockingQueue(),
+                    ) {
+                        override fun afterExecute(
+                            task: Runnable,
+                            error: Throwable?,
+                        ) {
+                            super.afterExecute(task, error)
+                            secondCompleted.countDown()
+                        }
+                    }
+                }
+            }.buildKnowledgeGraph(corpus.pathString)
 
-        val lines = root.resolve("output/chunks/demo.txt").readText().lineSequence().filter { it.isNotEmpty() }.toList()
+        val lines =
+            root
+                .resolve("output/chunks/demo.txt")
+                .readText()
+                .lineSequence()
+                .filter { it.isNotEmpty() }
+                .toList()
         val firstId = lines.first().substringAfter("id: ").substringBefore('\t')
         assertEquals(firstId, graph.single { it.relation == "visits" }.startNode.properties["chunk id"])
         assertTrue(lines.first().endsWith("First input"))

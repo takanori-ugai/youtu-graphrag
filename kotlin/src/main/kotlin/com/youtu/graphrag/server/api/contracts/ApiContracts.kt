@@ -45,6 +45,7 @@ data class ReasoningStep(
 @Serializable
 data class QuestionResponse(
     val answer: String,
+    @SerialName("evidence_dataset") val evidenceDataset: String? = null,
     @SerialName("sub_questions") val subQuestions: List<Map<String, String>> = emptyList(),
     @SerialName("retrieved_triples") val retrievedTriples: List<String> = emptyList(),
     @SerialName("retrieved_chunks") val retrievedChunks: List<String> = emptyList(),

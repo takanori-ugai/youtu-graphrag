@@ -18,6 +18,8 @@ wheels/
 *.pkl
 *.npy
 *.index
+*.graphrag.lock
+*.json.lock
 *.json
 
 data/

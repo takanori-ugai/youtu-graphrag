@@ -7,6 +7,8 @@ import com.youtu.graphrag.shared.config.ConfigManager
 import com.youtu.graphrag.shared.constructor.KTBuilder
 import com.youtu.graphrag.shared.io.pruneConstructionArtifacts
 import com.youtu.graphrag.shared.io.writeAtomically
+import com.youtu.graphrag.shared.llm.LlmClient
+import com.youtu.graphrag.shared.llm.LlmClientFactory
 import io.github.oshai.kotlinlogging.KotlinLogging
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
@@ -28,6 +30,7 @@ data class GraphConstructionResult(
 class GraphConstructionService(
     private val config: ConfigManager,
     private val rootDir: Path = Path.of("."),
+    private val llmClient: LlmClient = LlmClientFactory.fromEnvironment(),
 ) {
     private val logger = KotlinLogging.logger {}
     private val mapper = ObjectMapper().registerKotlinModule()
@@ -38,7 +41,11 @@ class GraphConstructionService(
     private val logsDir = resolveConfiguredPath(config.output.logsDir)
     private val cacheDir = resolveConfiguredPath(config.retrieval.cacheDir)
     private val schemasDir = rootDir.resolve("schemas")
-    private val buildLocks = Array(32) { Any() }
+    private val buildLocks =
+        Array(32) {
+            java.util.concurrent.locks
+                .ReentrantLock()
+        }
 
     private fun requireSafeDatasetName(datasetName: String): String {
         require(Regex("""^[\p{L}\p{N}_-]+$""").matches(datasetName)) {
@@ -47,11 +54,9 @@ class GraphConstructionService(
         return datasetName
     }
 
-    fun constructGraph(datasetName: String): GraphConstructionResult =
-        buildGraph(datasetName, reconstruct = false)
+    fun constructGraph(datasetName: String): GraphConstructionResult = buildGraph(datasetName, reconstruct = false)
 
-    fun reconstructGraph(datasetName: String): GraphConstructionResult =
-        buildGraph(datasetName, reconstruct = true)
+    fun reconstructGraph(datasetName: String): GraphConstructionResult = buildGraph(datasetName, reconstruct = true)
 
     private fun buildGraph(
         datasetName: String,
@@ -59,7 +64,8 @@ class GraphConstructionService(
     ): GraphConstructionResult {
         val safeDatasetName = requireSafeDatasetName(datasetName)
         val lock = buildLocks[Math.floorMod(safeDatasetName.hashCode(), buildLocks.size)]
-        return synchronized(lock) {
+        lock.lockInterruptibly()
+        try {
             val corpusPath =
                 (if (reconstruct) resolveCorpusPathForReconstruct(safeDatasetName) else resolveCorpusPathWithDemoFallback(safeDatasetName))
                     ?: throw DatasetNotFoundException("Dataset not found")
@@ -71,6 +77,7 @@ class GraphConstructionService(
                     mode = config.construction.mode,
                     config = config,
                     rootDir = rootDir,
+                    llmClient = llmClient,
                     evolveSchema = schemaPath.fileName.toString() == "$safeDatasetName.json",
                 )
 
@@ -86,16 +93,20 @@ class GraphConstructionService(
                     cache = cacheDir.resolve(safeDatasetName),
                     uploadedDir = rootDir.resolve("data/uploaded"),
                     configuredDatasets = config.datasets.keys,
-                    configuredGraphs = config.datasets.values.mapNotNull { dataset ->
-                        dataset.graphOutput.takeIf { it.isNotBlank() }?.let(::resolveConfiguredPath)
-                    }.toSet(),
+                    configuredGraphs =
+                        config.datasets.values
+                            .mapNotNull { dataset ->
+                                dataset.graphOutput.takeIf { it.isNotBlank() }?.let(::resolveConfiguredPath)
+                            }.toSet(),
                 )
             }.onFailure { logger.warn(it) { "Failed to remove stale artifacts for '$safeDatasetName'" } }
-            GraphConstructionResult(
+            return GraphConstructionResult(
                 success = true,
                 message = if (reconstruct) "Dataset reconstructed successfully" else "Graph construction completed!",
                 graphData = loadGraphVisualization(safeDatasetName) ?: defaultGraphVisualization(),
             )
+        } finally {
+            lock.unlock()
         }
     }
 

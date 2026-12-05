@@ -351,7 +351,8 @@ fun Application.youtuGraphRagModule() {
 
         post("/api/ask-question") {
             val request = call.receive<QuestionRequest>()
-            val clientId = call.request.queryParameters["client_id"] ?: "default"
+            val clientId = call.request.queryParameters["client_id"]?.takeIf { it.isNotBlank() } ?: "default"
+            val privateQaEvents = clientId != "default"
 
             sendProgressUpdate(
                 wsManager = wsManager,
@@ -360,17 +361,19 @@ fun Application.youtuGraphRagModule() {
                 progress = 10,
                 message = "Initializing retrieval system (agent mode)...",
             )
-            sendQaUpdate(
-                wsManager = wsManager,
-                clientId = clientId,
-                stage = "start",
-                extra =
-                    mapOf(
-                        "dataset" to request.datasetName,
-                        "question" to request.question,
-                        "message" to "Question processing started",
-                    ),
-            )
+            if (privateQaEvents) {
+                sendQaUpdate(
+                    wsManager = wsManager,
+                    clientId = clientId,
+                    stage = "start",
+                    extra =
+                        mapOf(
+                            "dataset" to request.datasetName,
+                            "question" to request.question,
+                            "message" to "Question processing started",
+                        ),
+                )
+            }
 
             try {
                 sendProgressUpdate(
@@ -409,12 +412,14 @@ fun Application.youtuGraphRagModule() {
                                     )
                                 }
                             }
-                            sendQaUpdate(
-                                wsManager = wsManager,
-                                clientId = clientId,
-                                stage = update.stage,
-                                extra = update.payload,
-                            )
+                            if (privateQaEvents) {
+                                sendQaUpdate(
+                                    wsManager = wsManager,
+                                    clientId = clientId,
+                                    stage = update.stage,
+                                    extra = update.payload,
+                                )
+                            }
                         },
                     )
 
@@ -425,18 +430,20 @@ fun Application.youtuGraphRagModule() {
                     progress = 100,
                     message = "Answer generation completed!",
                 )
-                wsManager.sendMessage(
-                    clientId = clientId,
-                    message =
-                        mapOf(
-                            "type" to "qa_complete",
-                            "answer_preview" to response.answer.take(300),
-                            "sub_questions_count" to response.subQuestions.size,
-                            "triples_final_count" to response.retrievedTriples.size,
-                            "chunks_final_count" to response.retrievedChunks.size,
-                            "timestamp" to websocketTimestamp(),
-                        ),
-                )
+                if (privateQaEvents) {
+                    wsManager.sendMessage(
+                        clientId = clientId,
+                        message =
+                            mapOf(
+                                "type" to "qa_complete",
+                                "answer_preview" to response.answer.take(300),
+                                "sub_questions_count" to response.subQuestions.size,
+                                "triples_final_count" to response.retrievedTriples.size,
+                                "chunks_final_count" to response.retrievedChunks.size,
+                                "timestamp" to websocketTimestamp(),
+                            ),
+                    )
+                }
 
                 call.respond(response)
             } catch (error: GraphArtifactNotFoundException) {
@@ -683,9 +690,11 @@ fun Application.youtuGraphRagModule() {
         get("/api/graph/{dataset_name}") {
             val datasetName = call.parameters["dataset_name"] ?: "demo"
             try {
-                val graphData =
-                    graphConstructionService.loadGraphVisualization(datasetName)
-                        ?: graphConstructionService.defaultGraphVisualization()
+                val graphData = graphConstructionService.loadGraphVisualization(datasetName)
+                if (graphData == null) {
+                    call.respond(HttpStatusCode.NotFound, mapOf("detail" to "Graph not found"))
+                    return@get
+                }
                 val payload = graphData.toString()
                 call.respondText(payload, ContentType.Application.Json)
             } catch (error: IllegalArgumentException) {

@@ -18,6 +18,11 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
 class QuestionAnsweringServiceTest {
+    private val emptyExtractionClient =
+        object : com.youtu.graphrag.shared.llm.LlmClient {
+            override fun complete(prompt: String): String = "{}"
+        }
+
     private val mapper = ObjectMapper().registerKotlinModule()
 
     @Test
@@ -27,10 +32,11 @@ class QuestionAnsweringServiceTest {
         config.overrideConfig(
             mapOf(
                 "embeddings" to mapOf("provider" to "hash"),
-                "prompts" to mapOf(
-                    "decomposition" to mapOf("general" to "DECOMPOSE::{question}"),
-                    "retrieval" to mapOf("general" to "ANSWER::{question}\n{context}"),
-                ),
+                "prompts" to
+                    mapOf(
+                        "decomposition" to mapOf("general" to "DECOMPOSE::{question}"),
+                        "retrieval" to mapOf("general" to "ANSWER::{question}\n{context}"),
+                    ),
             ),
         )
         val graph = root.resolve("output/graphs/demo_new.json")
@@ -55,8 +61,10 @@ class QuestionAnsweringServiceTest {
                     object : LlmClient {
                         override fun complete(prompt: String): String =
                             when {
-                                prompt.startsWith("DECOMPOSE::") ->
+                                prompt.startsWith("DECOMPOSE::") -> {
                                     """{"sub_questions":[{"sub-question":"Question"}]}"""
+                                }
+
                                 else -> {
                                     prompts.add(prompt)
                                     if (prompt.contains("Previous Thoughts:")) "So the answer is: Done" else "Initial answer"
@@ -82,10 +90,11 @@ class QuestionAnsweringServiceTest {
         config.overrideConfig(
             mapOf(
                 "triggers" to mapOf("mode" to "agent"),
-                "prompts" to mapOf(
-                    "decomposition" to mapOf("general" to "DECOMPOSE::{question}"),
-                    "retrieval" to mapOf("general" to "ANSWER::{question}\n{context}"),
-                ),
+                "prompts" to
+                    mapOf(
+                        "decomposition" to mapOf("general" to "DECOMPOSE::{question}"),
+                        "retrieval" to mapOf("general" to "ANSWER::{question}\n{context}"),
+                    ),
             ),
         )
         val graph = root.resolve("output/graphs/demo_new.json")
@@ -102,8 +111,10 @@ class QuestionAnsweringServiceTest {
                     object : LlmClient {
                         override fun complete(prompt: String): String =
                             when {
-                                prompt.startsWith("DECOMPOSE::") ->
+                                prompt.startsWith("DECOMPOSE::") -> {
                                     """{"sub_questions":[{"sub-question":"Question"}]}"""
+                                }
+
                                 else -> {
                                     prompts.add(prompt)
                                     if (prompt.contains("Previous Thoughts:")) "So the answer is: Done" else "Answer"
@@ -132,10 +143,11 @@ class QuestionAnsweringServiceTest {
                 "triggers" to mapOf("mode" to "agent"),
                 "embeddings" to mapOf("provider" to "hash"),
                 "retrieval" to mapOf("top_k_filter" to 1, "agent" to mapOf("max_steps" to 2)),
-                "prompts" to mapOf(
-                    "decomposition" to mapOf("general" to "DECOMPOSE::{question}"),
-                    "retrieval" to mapOf("general" to "QUESTION {question}\n{context}\nEND {{literal}}"),
-                ),
+                "prompts" to
+                    mapOf(
+                        "decomposition" to mapOf("general" to "DECOMPOSE::{question}"),
+                        "retrieval" to mapOf("general" to "QUESTION {question}\n{context}\nEND {{literal}}"),
+                    ),
             ),
         )
         assertEquals(1, config.retrieval.topKFilter)
@@ -157,10 +169,14 @@ class QuestionAnsweringServiceTest {
                     object : LlmClient {
                         override fun complete(prompt: String): String =
                             when {
-                                prompt.startsWith("DECOMPOSE::") ->
+                                prompt.startsWith("DECOMPOSE::") -> {
                                     """{"sub_questions":[{"sub-question":"alpha"}]}"""
-                                prompt.contains("Previous Thoughts:") ->
+                                }
+
+                                prompt.contains("Previous Thoughts:") -> {
                                     if (++steps == 1) "The new query is: beta" else "So the answer is: interim"
+                                }
+
                                 else -> {
                                     prompts.add(prompt)
                                     if (prompt.contains("=== Final Triples ===")) "Final answer" else "Initial answer"
@@ -237,7 +253,7 @@ class QuestionAnsweringServiceTest {
                 ),
         )
 
-        val constructionService = GraphConstructionService(config = config, rootDir = root)
+        val constructionService = GraphConstructionService(config = config, rootDir = root, llmClient = emptyExtractionClient)
         constructionService.constructGraph("qa_ds")
 
         val qaService =
@@ -288,7 +304,7 @@ class QuestionAnsweringServiceTest {
             ),
         )
 
-        val constructionService = GraphConstructionService(config = config, rootDir = root)
+        val constructionService = GraphConstructionService(config = config, rootDir = root, llmClient = emptyExtractionClient)
         constructionService.constructGraph("demo")
 
         assertTrue(root.resolve("output/graphs/demo_new.json").exists())
@@ -305,7 +321,7 @@ class QuestionAnsweringServiceTest {
             }
 
         assertTrue(response.answer.isNotBlank())
-        assertTrue(response.retrievedChunks.isEmpty())
+        assertEquals("demo", response.evidenceDataset)
     }
 
     @Test
@@ -325,7 +341,7 @@ class QuestionAnsweringServiceTest {
                 ),
         )
 
-        val constructionService = GraphConstructionService(config = config, rootDir = root)
+        val constructionService = GraphConstructionService(config = config, rootDir = root, llmClient = emptyExtractionClient)
         constructionService.constructGraph("multi_ds")
 
         val qaService =
@@ -376,7 +392,7 @@ class QuestionAnsweringServiceTest {
                 ),
         )
 
-        val constructionService = GraphConstructionService(config = config, rootDir = root)
+        val constructionService = GraphConstructionService(config = config, rootDir = root, llmClient = emptyExtractionClient)
         constructionService.constructGraph("llm_ds")
 
         val qaService =
@@ -417,7 +433,7 @@ class QuestionAnsweringServiceTest {
                 ),
         )
 
-        val constructionService = GraphConstructionService(config = config, rootDir = root)
+        val constructionService = GraphConstructionService(config = config, rootDir = root, llmClient = emptyExtractionClient)
         constructionService.constructGraph("ircot_fallback_ds")
 
         var retrievalPromptCalls = 0
@@ -483,7 +499,7 @@ class QuestionAnsweringServiceTest {
                 ),
         )
 
-        val constructionService = GraphConstructionService(config = config, rootDir = root)
+        val constructionService = GraphConstructionService(config = config, rootDir = root, llmClient = emptyExtractionClient)
         constructionService.constructGraph("ircot_marker_ds")
 
         var retrievalPromptCalls = 0
@@ -556,7 +572,7 @@ class QuestionAnsweringServiceTest {
                 ),
         )
 
-        val constructionService = GraphConstructionService(config = config, rootDir = root)
+        val constructionService = GraphConstructionService(config = config, rootDir = root, llmClient = emptyExtractionClient)
         constructionService.constructGraph("ircot_iterative_ds")
 
         var retrievalPromptCalls = 0
@@ -639,7 +655,7 @@ class QuestionAnsweringServiceTest {
                 ),
         )
 
-        val constructionService = GraphConstructionService(config = config, rootDir = root)
+        val constructionService = GraphConstructionService(config = config, rootDir = root, llmClient = emptyExtractionClient)
         constructionService.constructGraph("ircot_repeat_query_ds")
 
         var retrievalPromptCalls = 0

@@ -5,13 +5,14 @@ import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.module.kotlin.registerKotlinModule
 import com.youtu.graphrag.server.api.QuestionAnsweringService
+import com.youtu.graphrag.shared.config.ConfigManager
+import com.youtu.graphrag.shared.config.ConfigProvider
+import com.youtu.graphrag.shared.constructor.KTBuilder
+import com.youtu.graphrag.shared.io.constructionChunkPath
 import com.youtu.graphrag.shared.io.pruneConstructionArtifacts
 import com.youtu.graphrag.shared.io.publishFilePair
 import com.youtu.graphrag.shared.io.withArtifactLock
 import com.youtu.graphrag.shared.io.withStagedFile
-import com.youtu.graphrag.shared.config.ConfigManager
-import com.youtu.graphrag.shared.config.ConfigProvider
-import com.youtu.graphrag.shared.constructor.KTBuilder
 import com.youtu.graphrag.shared.llm.LlmClient
 import com.youtu.graphrag.shared.llm.LlmClientFactory
 import com.youtu.graphrag.shared.retriever.IrcotPromptSource
@@ -84,8 +85,9 @@ class MainCommand(
         applyOverridesIfPresent(config)
         setupEnvironment(config)
 
-        runConstructorWorkflow(config)
+        val failedBuilds = runConstructorWorkflow(config)
         runRetrievalWorkflow(config)
+        check(failedBuilds.isEmpty()) { "Graph construction failed for ${failedBuilds.joinToString()}" }
     }
 
     private fun applyOverridesIfPresent(config: ConfigManager) {
@@ -115,13 +117,14 @@ class MainCommand(
         logger.info { "Datasets: ${datasets.joinToString(", ")}" }
     }
 
-    private fun runConstructorWorkflow(config: ConfigManager) {
+    private fun runConstructorWorkflow(config: ConfigManager): List<String> {
         if (!config.triggers.constructorTrigger) {
             logger.info { "Constructor workflow disabled by triggers.constructor_trigger=false" }
-            return
+            return emptyList()
         }
 
         logger.info { "Starting knowledge graph construction..." }
+        val failures = mutableListOf<String>()
         datasets.forEach { datasetName ->
             try {
                 val datasetConfig = config.getDatasetConfig(datasetName)
@@ -138,28 +141,37 @@ class MainCommand(
                 builder.buildKnowledgeGraph(datasetConfig.corpusPath, datasetConfig.graphOutput)
                 val graphsDir = resolvePath(config.output.graphsDir)
                 val chunksDir = resolvePath(config.output.chunksDir)
+                val defaultGraph = graphsDir.resolve("${datasetName}_new.json")
+                val graphFile = datasetConfig.graphOutput.takeIf { it.isNotBlank() }?.let(::resolvePath) ?: defaultGraph
                 runCatching {
                     pruneConstructionArtifacts(
                         dataset = sanitizeDatasetName(datasetName),
-                        graphFile = datasetConfig.graphOutput.takeIf { it.isNotBlank() }?.let(::resolvePath)
-                            ?: graphsDir.resolve("${datasetName}_new.json"),
-                        chunkFile = chunksDir.resolve("$datasetName.txt"),
+                        graphFile = graphFile,
+                        chunkFile = constructionChunkPath(defaultGraph, chunksDir.resolve("$datasetName.txt"), graphFile),
                         graphsDir = graphsDir,
                         chunksDir = chunksDir,
                         logsDir = resolvePath(config.output.logsDir),
                         cache = resolvePath(config.retrieval.cacheDir).resolve(sanitizeDatasetName(datasetName)),
                         uploadedDir = resolvePath("data/uploaded"),
                         configuredDatasets = config.datasets.keys,
-                        configuredGraphs = config.datasets.values.mapNotNull { dataset ->
-                            dataset.graphOutput.takeIf { it.isNotBlank() }?.let(::resolvePath)
-                        }.toSet(),
+                        configuredGraphs =
+                            config.datasets.values
+                                .mapNotNull { dataset ->
+                                    dataset.graphOutput.takeIf { it.isNotBlank() }?.let(::resolvePath)
+                                }.toSet(),
                     )
                 }.onFailure { logger.warn(it) { "Failed to remove stale artifacts for '$datasetName'" } }
                 logger.info { "Successfully built knowledge graph for dataset: $datasetName" }
+            } catch (error: InterruptedException) {
+                throw error
+            } catch (error: java.util.concurrent.CancellationException) {
+                throw error
             } catch (error: Exception) {
+                failures.add(datasetName)
                 logger.error(error) { "Failed to build knowledge graph for dataset: $datasetName" }
             }
         }
+        return failures
     }
 
     private fun runRetrievalWorkflow(config: ConfigManager) {
@@ -190,10 +202,13 @@ class MainCommand(
 
                 val qaResults =
                     runBlocking {
-                        val preparedDataset = qaService.prepareDataset(datasetName)
+                        var preparedDatasetCache: com.youtu.graphrag.server.api.PreparedQaDataset? = null
                         val results = mutableListOf<Map<String, Any?>>()
                         qaItems.forEachIndexed { index, qaItem ->
                             try {
+                                val preparedDataset =
+                                    preparedDatasetCache
+                                        ?: qaService.prepareDataset(datasetName).also { preparedDatasetCache = it }
                                 var responseAnswer = ""
                                 lateinit var answered: com.youtu.graphrag.server.api.contracts.QuestionResponse
                                 val elapsedMs =
@@ -381,8 +396,16 @@ class MainCommand(
             return EvalOutcome(result = null, method = "skipped_no_reference")
         }
 
-        val result = evaluateWithLlm(question, reference, generatedAnswer)
-        return EvalOutcome(result = result, method = "llm")
+        return try {
+            EvalOutcome(result = evaluateWithLlm(question, reference, generatedAnswer), method = "llm")
+        } catch (error: java.util.concurrent.CancellationException) {
+            throw error
+        } catch (error: InterruptedException) {
+            throw error
+        } catch (error: Exception) {
+            logger.warn(error) { "Answer evaluation failed" }
+            EvalOutcome(result = null, method = "llm_unavailable")
+        }
     }
 
     private fun evaluateWithLlm(
@@ -408,7 +431,6 @@ class MainCommand(
         val rendered = Regex("""\{(question|reference|answer)}""").replace(prompt) { fields.getValue(it.groupValues[1]) }
         return if (llmClient.complete(rendered).trim() == "1") "1" else "0"
     }
-
 }
 
 internal fun loadQaItems(

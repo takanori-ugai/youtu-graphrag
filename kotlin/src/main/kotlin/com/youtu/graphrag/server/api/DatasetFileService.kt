@@ -485,7 +485,10 @@ class DatasetFileService(
         }
     }
 
-    private fun availableUploadPath(directory: Path, filename: String): Path {
+    private fun availableUploadPath(
+        directory: Path,
+        filename: String,
+    ): Path {
         var candidate = filename
         val stem = filename.substringBeforeLast('.')
         val extension = filename.substringAfterLast('.', "")

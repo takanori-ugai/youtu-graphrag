@@ -80,6 +80,7 @@ class PythonGraphSearchTest {
             object : TextEmbedder {
                 override val dimensions = 2
                 override val modelTag = "fixed-path"
+
                 override fun embed(text: String): FloatArray =
                     when (text) {
                         "Question", "Start", "Start,none", "Junction path Endpoint" -> floatArrayOf(1f, 0f)
@@ -98,16 +99,18 @@ class PythonGraphSearchTest {
 
     @Test
     fun `chunk reranking uses inner product and nonnegative cosine before applying the output limit`() {
-        val embeddings = mapOf(
-            "Question" to floatArrayOf(1f, 0f),
-            "Broad" to floatArrayOf(1.2f, 2.4f),
-            "Focused" to floatArrayOf(1f, 0f),
-            "Opposite" to floatArrayOf(-0.5f, 0f),
-        )
+        val embeddings =
+            mapOf(
+                "Question" to floatArrayOf(1f, 0f),
+                "Broad" to floatArrayOf(1.2f, 2.4f),
+                "Focused" to floatArrayOf(1f, 0f),
+                "Opposite" to floatArrayOf(-0.5f, 0f),
+            )
         val embedder =
             object : TextEmbedder {
                 override val dimensions = 2
                 override val modelTag = "fixed-rerank"
+
                 override fun embed(text: String): FloatArray = embeddings.getValue(text)
             }
         val chunks = linkedMapOf("b" to "Broad", "f" to "Focused", "o" to "Opposite")
@@ -133,12 +136,16 @@ class PythonGraphSearchTest {
         val embedder =
             object : TextEmbedder by scores {
                 override fun embed(text: String): FloatArray =
-                    if (text == "Alice engineer has France") floatArrayOf(0.75f, kotlin.math.sqrt(1f - 0.75f * 0.75f))
-                    else scores.embed(text)
+                    if (text == "Alice engineer has France") {
+                        floatArrayOf(0.75f, kotlin.math.sqrt(1f - 0.75f * 0.75f))
+                    } else {
+                        scores.embed(text)
+                    }
             }
-        val search = PythonGraphSearch(edges, chunks, 3, 1, embedder) { texts ->
-            texts.filterNot { it == "Alice engineer knows Paris" }.associateWith(embedder::embed)
-        }
+        val search =
+            PythonGraphSearch(edges, chunks, 3, 1, embedder) { texts ->
+                texts.filterNot { it == "Alice engineer knows Paris" }.associateWith(embedder::embed)
+            }
 
         val result = search.search("Question", emptySet(), listOf("person"), outputLimit = 2)
         val triples = (result["triples"] as List<*>).map { it.toString() }
