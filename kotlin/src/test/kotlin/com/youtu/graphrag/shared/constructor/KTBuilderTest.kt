@@ -36,6 +36,7 @@ class KTBuilderTest {
                 it.parent.createDirectories()
                 it.writeText("old chunks")
             }
+        var response: String? = null
         val builder =
             KTBuilder(
                 datasetName = "demo",
@@ -45,13 +46,16 @@ class KTBuilderTest {
                 rootDir = root,
                 llmClient =
                     object : LlmClient {
-                        override fun complete(prompt: String): String = error("provider unavailable")
+                        override fun complete(prompt: String): String = response ?: error("provider unavailable")
                     },
             )
 
-        assertFailsWith<IllegalStateException> { builder.buildKnowledgeGraph(corpus.pathString) }
-        assertEquals("old graph", graph.readText())
-        assertEquals("old chunks", chunks.readText())
+        for (failedResponse in listOf(null, "{", """{"triples":[""")) {
+            response = failedResponse
+            assertFailsWith<IllegalStateException> { builder.buildKnowledgeGraph(corpus.pathString) }
+            assertEquals("old graph", graph.readText())
+            assertEquals("old chunks", chunks.readText())
+        }
     }
 
     @Test
@@ -77,6 +81,28 @@ class KTBuilderTest {
         val relation = relationships.single { it.relation == "works_at" }
         assertEquals("Alice", relation.startNode.properties["name"])
         assertEquals("Acme", relation.endNode.properties["name"])
+    }
+
+    @Test
+    fun `graph retains a complete triple and drops a triple ending inside an entity name`() {
+        val root = Files.createTempDirectory("graphrag-truncated-extraction")
+        val corpus = root.resolve("corpus.json").also { it.writeText("""["Alice and Bob work at Acme."]""") }
+        val builder =
+            KTBuilder(
+                datasetName = "demo",
+                schemaPath = root.resolve("schema.json").pathString,
+                mode = "noagent",
+                config = createTestConfig(root, "noagent"),
+                rootDir = root,
+                llmClient =
+                    object : LlmClient {
+                        override fun complete(prompt: String): String = """{"triples":[["Alice","works_at","Acme"],["Bob","works_at","Ac"""
+                    },
+            )
+
+        val relationship = builder.buildKnowledgeGraph(corpus.pathString).single { it.relation == "works_at" }
+        assertEquals("Alice", relationship.startNode.properties["name"])
+        assertEquals("Acme", relationship.endNode.properties["name"])
     }
 
     @Test

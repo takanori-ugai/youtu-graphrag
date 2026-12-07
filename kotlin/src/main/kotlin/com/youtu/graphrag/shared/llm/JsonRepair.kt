@@ -5,67 +5,60 @@ internal class JsonRepair(
     private val text: String,
     start: Int,
 ) {
-    private var position = start
+    var position = start
+        private set
     private val current: Char? get() = text.getOrNull(position)
 
-    fun parse(): Any? = readValue(0)
+    fun parse(): Any? = readValue(0).takeUnless { it === IncompleteValue }
 
     private fun readValue(depth: Int): Any? {
         // Model output is shallow. Bound recursion on arbitrary input.
-        if (depth >= 128) return null
-        skipWhitespace()
+        if (depth >= 128) return IncompleteValue
+        skipTrivia()
         return when (current) {
-            '{' -> readObject(depth + 1)
-            '[' -> readArray(depth + 1)
-            '"', '\'', '“', '‘' -> readString()
-            null, '}', ']', ',' -> null
+            '{' -> readObject(depth + 1) ?: IncompleteValue
+            '[' -> readArray(depth + 1) ?: IncompleteValue
+            '"', '\'', '“', '‘' -> readString() ?: IncompleteValue
+            null, '}', ']', ',', '`' -> IncompleteValue
             else -> readBareValue()
         }
     }
 
-    private fun readObject(depth: Int): Map<String, Any?> {
+    private fun readObject(depth: Int): Map<String, Any?>? {
         position++
         val fields = linkedMapOf<String, Any?>()
         while (true) {
-            skipSeparators()
-            if (atEnd('}')) break
+            skipTrivia(allowCommas = true)
+            if (consume('}')) return fields
             val key = readKey() ?: break
-            skipWhitespace()
+            skipTrivia()
             if (current == ':') position++
-            skipWhitespace()
+            skipTrivia()
             val start = position
             val value = readValue(depth)
-            if (position > start) {
-                fields[key] = value
-            } else if (current == ',') {
-                fields[key] = null
-            } else {
-                break
-            }
+            if (value === IncompleteValue && (position != start || current != ',')) break
+            fields[key] = value.takeUnless { it === IncompleteValue }
         }
-        return fields
+        return fields.takeIf { it.isNotEmpty() }
     }
 
-    private fun readArray(depth: Int): List<Any?> {
+    private fun readArray(depth: Int): List<Any?>? {
         position++
         val values = mutableListOf<Any?>()
         while (true) {
-            skipSeparators()
-            if (atEnd(']')) break
-            val start = position
+            skipTrivia(allowCommas = true)
+            if (consume(']')) return values
             val value = readValue(depth)
-            if (position == start) break
+            if (value === IncompleteValue) break
             values.add(value)
         }
-        return values
+        return values.takeIf { it.isNotEmpty() }
     }
 
-    private fun atEnd(close: Char): Boolean {
-        if (current == close) {
-            position++
-            return true
-        }
-        return current == null || current == '}' || current == ']'
+    private fun consume(close: Char): Boolean {
+        if (current != close) return false
+        position++
+        return true
     }
 
     private fun readKey(): String? {
@@ -75,24 +68,24 @@ internal class JsonRepair(
         return text.substring(start, position).takeIf(String::isNotEmpty)
     }
 
-    private fun readString(): String {
+    private fun readString(): String? {
         val closing =
             when (val opening = text[position++]) {
                 '“' -> '”'
                 '‘' -> '’'
                 else -> opening
             }
-        return buildString {
-            while (position < text.length) {
-                val char = text[position++]
-                if (char == closing) break
-                if (char == '\\' && position < text.length) {
-                    append(readEscape())
-                } else {
-                    append(char)
-                }
+        val value = StringBuilder()
+        while (position < text.length) {
+            val char = text[position++]
+            if (char == closing) return value.toString()
+            if (char == '\\' && position < text.length) {
+                value.append(readEscape())
+            } else {
+                value.append(char)
             }
         }
+        return null
     }
 
     private fun readEscape(): String =
@@ -139,26 +132,51 @@ internal class JsonRepair(
 
     private fun readBareValue(): Any? {
         val start = position
-        while (current?.let { it !in DELIMITERS && it !in QUOTES } == true) position++
-        val token = text.substring(start, position).trim()
-        return when (token.lowercase()) {
+        while (current?.let { it !in DELIMITERS && it !in QUOTES } == true) {
+            if (current == '#' || (current == '/' && (text.startsWith("//", position) || text.startsWith("/*", position)))) {
+                val value = parseBareToken(text.substring(start, position).trim())
+                if (value !is String) return value
+            }
+            position++
+        }
+        return if (current == null || current == '`') IncompleteValue else parseBareToken(text.substring(start, position).trim())
+    }
+
+    private fun parseBareToken(token: String): Any? =
+        when (token.lowercase()) {
             "null", "none", "" -> null
             "true" -> true
             "false" -> false
             else -> token.toIntOrNull() ?: token.toLongOrNull() ?: token.toDoubleOrNull() ?: token
         }
-    }
 
-    private fun skipWhitespace() {
-        while (current?.isWhitespace() == true) position++
-    }
+    private fun skipTrivia(allowCommas: Boolean = false) {
+        while (position < text.length) {
+            when {
+                current?.isWhitespace() == true || (allowCommas && current == ',') -> {
+                    position++
+                }
 
-    private fun skipSeparators() {
-        while (current?.let { it.isWhitespace() || it == ',' } == true) position++
+                text.startsWith("/*", position) -> {
+                    val end = text.indexOf("*/", position + 2)
+                    position = if (end < 0) text.length else end + 2
+                }
+
+                current == '#' || text.startsWith("//", position) -> {
+                    while (current != null && current != '\n' && current != '\r') position++
+                }
+
+                else -> {
+                    return
+                }
+            }
+        }
     }
 
     private companion object {
         val QUOTES = setOf('"', '\'', '“', '‘')
         const val DELIMITERS = "{}[],:\n\r`"
     }
+
+    private object IncompleteValue
 }
