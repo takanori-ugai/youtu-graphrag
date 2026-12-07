@@ -25,7 +25,10 @@ internal fun <T> withArtifactLock(
 internal fun <T> withConstructionLock(
     graphsDir: Path,
     action: () -> T,
-): T = withFileLock(Files.createDirectories(graphsDir).toRealPath().resolve("construction"), false, constructionLocks, action)
+): T {
+    if (!Files.isDirectory(graphsDir)) Files.createDirectories(graphsDir)
+    return withFileLock(graphsDir.toRealPath().resolve("construction"), false, constructionLocks, action)
+}
 
 private fun <T> withFileLock(
     path: Path,

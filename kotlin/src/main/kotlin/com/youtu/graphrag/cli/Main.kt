@@ -101,7 +101,7 @@ class MainCommand(
         } catch (error: Exception) {
             throw CommandLine.ParameterException(
                 CommandLine(this),
-                "Invalid JSON in --override argument: ${error.message}",
+                "Invalid --override argument: ${error.message}",
                 error,
             )
         }
