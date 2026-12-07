@@ -87,13 +87,11 @@ class FastTreeCommTest {
                 options =
                     TreeCommOptions(
                         enableSummary = true,
-                        summaryMaxWords = 16,
+                        summaryMaxWords = 1,
                     ),
             )
 
-        val summary = communities.first()["summary"]?.toString().orEmpty()
-        assertTrue(summary.isNotBlank())
-        assertTrue(summary.split(Regex("\\s+")).size <= 16)
+        assertEquals("Community", communities.first()["summary"])
     }
 
     @Test

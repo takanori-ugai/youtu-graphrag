@@ -120,8 +120,15 @@ class ConfigManager(
     fun overrideConfig(overrides: Map<String, Any?>) {
         val normalized = overrides.toMutableMap()
         normalizeRetrieval(normalized, migrate = false)
-        deepMerge(rawConfig, normalized)
-        parseConfig()
+        val merged = rawConfig.toMutableMap()
+        deepMerge(merged, normalized)
+        val strategyOverride = (normalized["retrieval"] as? Map<*, *>)?.get("strategy") as? Map<*, *>
+        val candidate = jsonMapper.convertValue(merged, AppConfig::class.java)
+        require(strategyOverride?.containsKey("enabled") != true || candidate.retrieval.strategy.algorithm != "python") {
+            "Overriding retrieval.strategy.enabled requires retrieval.strategy.algorithm=hybrid"
+        }
+        rawConfig = merged
+        parsedConfig = candidate
         validateConfig()
     }
 

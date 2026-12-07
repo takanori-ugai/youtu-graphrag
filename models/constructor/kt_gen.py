@@ -313,15 +313,17 @@ class KTBuilder:
                 or (entity_types is not None and (
                     not isinstance(entity_types, dict) or not all(isinstance(value, str) for value in entity_types.values())
                 ))
-                or (triples is not None and (
-                    not isinstance(triples, list)
-                    or any(not isinstance(triple, list) or len(triple) < 3
-                           or not all(isinstance(value, str) for value in triple[:3]) for triple in triples)
-                ))
+                or (triples is not None and not isinstance(triples, list))
                 or (new_types is not None and not isinstance(new_types, dict))
             ):
                 logger.warning(f"Skipping malformed extraction in {self.dataset_name}")
                 return {}
+            if triples is not None:
+                parsed["triples"] = [
+                    triple for triple in triples
+                    if isinstance(triple, list) and len(triple) >= 3
+                    and all(isinstance(value, str) for value in triple[:3])
+                ]
             return parsed
         except Exception as error:
             logger.warning(f"LLM extraction failed for a chunk in {self.dataset_name}: {error}")
@@ -454,7 +456,7 @@ class KTBuilder:
                         finally:
                             if os.path.exists(staged.name):
                                 os.unlink(staged.name)
-                    self.schema = current
+                self.schema = current
         except Exception as error:
             logger.error(f"Failed to update schema for dataset {self.dataset_name}: {error}")
 

@@ -318,8 +318,7 @@ class KTRetriever private constructor(
             val chunkPath = chunkPathOverride ?: defaultChunks
             val (relationships, chunks) =
                 withArtifactLock(chunkPath, shared = true) {
-                    val existingChunks = if (chunkPath.exists()) chunkPath else defaultChunks
-                    builder.loadRelationships(builder.resolvePath(graphPath)) to builder.loadChunks(existingChunks)
+                    builder.loadRelationships(builder.resolvePath(graphPath)) to builder.loadChunks(chunkPath)
                 }
             val pythonSearch =
                 if (config.retrieval.strategy.algorithm == "python" && config.retrieval.enableReranking) {

@@ -29,7 +29,8 @@ class KotlinParityTest(unittest.TestCase):
 
         for case in fixture["cases"]:
             with self.subTest(case=case), patch("utils.tree_comm.SentenceTransformer", return_value=FixedModel()), \
-                    patch("utils.tree_comm.call_llm_api.LLMCompletionCall"):
+                    patch("utils.tree_comm.call_llm_api.LLMCompletionCall"), \
+                    patch("utils.tree_comm.get_config", return_value=None):
                 tree = FastTreeComm(graph)
                 entity_ids = [node for node, data in graph.nodes(data=True) if data["label"] == "entity"]
                 partition = tree.detect_communities(entity_ids, merge_threshold=case["threshold"],

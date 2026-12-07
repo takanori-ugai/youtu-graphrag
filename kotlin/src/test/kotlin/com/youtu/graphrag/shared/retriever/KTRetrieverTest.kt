@@ -1095,7 +1095,7 @@ class KTRetrieverTest {
     }
 
     @Test
-    fun `processRetrievalResults tolerates missing chunk file`() {
+    fun `processRetrievalResults leaves evidence empty when explicit chunk file is missing`() {
         val root = Files.createTempDirectory("youtu-graphrag-retriever-missing-chunk-file-test")
         val config = createTestConfig(root)
         val datasetName = "missing_chunk_ds"
@@ -1116,12 +1116,15 @@ class KTRetrieverTest {
                 ),
         )
 
+        writeChunks(root.resolve("output/chunks/$datasetName.txt"), listOf("cx" to "Unrelated default evidence"))
+
         val retriever =
             createRetriever(
                 datasetName = datasetName,
                 config = config,
                 graphPath = graphPath.toString(),
                 rootDir = root,
+                chunkPathOverride = root.resolve("custom.chunks.txt"),
             )
         val (results, retrievalTime) = retriever.processRetrievalResults(question = "What mentions ChunklessA?")
         val chunkIds = (results["chunk_ids"] as? List<*>)?.map { it.toString() }.orEmpty()
@@ -1281,6 +1284,7 @@ class KTRetrieverTest {
         rootDir: Path = Path.of("."),
         topK: Int = 5,
         recallPaths: Int = 2,
+        chunkPathOverride: Path? = null,
     ): KTRetriever =
         KTRetriever.createAndBuild(
             datasetName = datasetName,
@@ -1291,6 +1295,7 @@ class KTRetrieverTest {
             mode = "agent",
             config = config,
             rootDir = rootDir,
+            chunkPathOverride = chunkPathOverride,
         )
 
     private fun createTestConfig(root: Path): ConfigManager {

@@ -158,7 +158,11 @@ class FastTreeComm(
             GraphCommunity(
                 id = "community_${community.id + 1}",
                 name = description?.name ?: "Community_${community.id}",
-                summary = description?.summary ?: fallbackSummary,
+                summary =
+                    (description?.summary ?: fallbackSummary)
+                        ?.split(Regex("\\s+"))
+                        ?.take(options.summaryMaxWords)
+                        ?.joinToString(" "),
                 members = community.members.map(graphNodes::getValue),
                 keywords = community.keywords.map(graphNodes::getValue),
                 edgeCount = community.edgeCount,
@@ -339,9 +343,7 @@ class FastTreeComm(
                             (result["summary"] as? String)
                                 ?.trim()
                                 ?.takeIf { it.isNotEmpty() }
-                                ?.split(Regex("\\s+"))
-                                ?.take(options.summaryMaxWords)
-                                ?.joinToString(" ")
+
                         put(id, CommunityDescription(name, summary))
                     }
                 }

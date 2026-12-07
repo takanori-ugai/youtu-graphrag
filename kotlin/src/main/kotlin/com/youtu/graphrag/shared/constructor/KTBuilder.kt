@@ -18,6 +18,7 @@ import com.youtu.graphrag.shared.graph.GraphRelationship
 import com.youtu.graphrag.shared.io.constructionChunkPath
 import com.youtu.graphrag.shared.io.publishFilePair
 import com.youtu.graphrag.shared.io.withArtifactLock
+import com.youtu.graphrag.shared.io.withConstructionLock
 import com.youtu.graphrag.shared.io.withStagedFile
 import com.youtu.graphrag.shared.io.writeAtomically
 import com.youtu.graphrag.shared.llm.LlmClient
@@ -133,8 +134,10 @@ class KTBuilder(
             withStagedFile(graphFile) { stagedGraph ->
                 writeChunksFile(chunks, stagedChunks)
                 GraphArtifactCodec.write(stagedGraph, graphFile, relationships, mapper)
-                withArtifactLock(chunkFile) {
-                    publishFilePair(stagedChunks, chunkFile, stagedGraph, graphFile)
+                withConstructionLock(resolveOutputPath(config.output.graphsDir)) {
+                    withArtifactLock(chunkFile) {
+                        publishFilePair(stagedChunks, chunkFile, stagedGraph, graphFile)
+                    }
                 }
             }
         }

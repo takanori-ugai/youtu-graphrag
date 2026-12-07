@@ -13,10 +13,24 @@ import java.nio.file.attribute.PosixFileAttributeView
 private val logger = KotlinLogging.logger {}
 
 private val artifactLocks = Array(64) { Any() }
+private val constructionLocks = Array(64) { Any() }
 
 internal fun <T> withArtifactLock(
     path: Path,
     shared: Boolean = false,
+    action: () -> T,
+): T = withFileLock(path, shared, artifactLocks, action)
+
+// Construction publication can take a chunk lock while holding this lock.
+internal fun <T> withConstructionLock(
+    graphsDir: Path,
+    action: () -> T,
+): T = withFileLock(Files.createDirectories(graphsDir).toRealPath().resolve("construction"), false, constructionLocks, action)
+
+private fun <T> withFileLock(
+    path: Path,
+    shared: Boolean,
+    locks: Array<Any>,
     action: () -> T,
 ): T {
     val absolute = path.toAbsolutePath().normalize()
@@ -27,7 +41,7 @@ internal fun <T> withArtifactLock(
             .toPath()
             .resolve(absolute.fileName)
     val lockFile = target.resolveSibling(".${target.fileName}.graphrag.lock")
-    return synchronized(artifactLocks[Math.floorMod(target.hashCode(), artifactLocks.size)]) {
+    return synchronized(locks[Math.floorMod(target.hashCode(), locks.size)]) {
         Files.createDirectories(lockFile.parent)
         if (shared) {
             if (!Files.exists(lockFile)) {
