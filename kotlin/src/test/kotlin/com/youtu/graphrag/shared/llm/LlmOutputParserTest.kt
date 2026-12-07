@@ -37,6 +37,31 @@ class LlmOutputParserTest {
     }
 
     @Test
+    fun `recovers truncated extraction with unquoted keys and missing commas`() {
+        val raw = """
+            <think>Example: [irrelevant]</think>
+            Result [draft]:
+            ```json
+            {triples: [[“Alice” "works_at", Acme Corporation], ["Bob", "joined", 'Acme Corporation']
+        """.trimIndent()
+
+        assertEquals(
+            mapOf("triples" to listOf(listOf("Alice", "works_at", "Acme Corporation"), listOf("Bob", "joined", "Acme Corporation"))),
+            LlmOutputParser.parseJsonObject(raw),
+        )
+    }
+
+    @Test
+    fun `repair preserves quoted literals punctuation and escapes`() {
+        val raw = """{"attributes": {"Alice": ["True, None, and \"quoted\" text",]}, entity_types: None}"""
+        val parsed = assertNotNull(LlmOutputParser.parseJsonObject(raw))
+
+        assertEquals(mapOf("Alice" to listOf("True, None, and \"quoted\" text")), parsed["attributes"])
+        assertTrue(parsed.containsKey("entity_types"))
+        assertNull(parsed["entity_types"])
+    }
+
+    @Test
     fun `parse json value returns null on non json output`() {
         val parsed = LlmOutputParser.parseJsonObject("not valid json at all")
         assertNull(parsed)

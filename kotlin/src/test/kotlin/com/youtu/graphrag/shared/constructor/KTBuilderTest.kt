@@ -55,6 +55,30 @@ class KTBuilderTest {
     }
 
     @Test
+    fun `triples survive missing optional extraction fields`() {
+        val root = Files.createTempDirectory("youtu-graphrag-ktbuilder-partial")
+        val schemaPath = root.resolve("schema.json").also { it.writeText("{}") }
+        val corpusPath = root.resolve("corpus.json")
+        mapper.writeValue(corpusPath.toFile(), listOf(mapOf("text" to "Alice works at Acme.")))
+        val builder =
+            KTBuilder(
+                datasetName = "partial",
+                schemaPath = schemaPath.pathString,
+                mode = "noagent",
+                config = createTestConfig(root = root, mode = "noagent"),
+                rootDir = root,
+                llmClient = object : LlmClient {
+                    override fun complete(prompt: String): String = """{triples: [["Alice", "works_at", "Acme"]"""
+                },
+            )
+
+        val relationships = builder.buildKnowledgeGraph(corpusPath.pathString)
+        val relation = relationships.single { it.relation == "works_at" }
+        assertEquals("Alice", relation.startNode.properties["name"])
+        assertEquals("Acme", relation.endNode.properties["name"])
+    }
+
+    @Test
     fun `buildKnowledgeGraph maps llm extraction payload into graph relationships`() {
         val root = Files.createTempDirectory("youtu-graphrag-ktbuilder-extraction-test")
         val schemaPath = root.resolve("schemas/demo.json").also { it.parent.createDirectories() }

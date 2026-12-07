@@ -9,6 +9,7 @@ object LlmOutputParser {
         ObjectMapper()
             .registerKotlinModule()
             .configure(DeserializationFeature.FAIL_ON_UNKNOWN_PROPERTIES, false)
+            .enable(DeserializationFeature.FAIL_ON_TRAILING_TOKENS)
 
     private val fenceRegex =
         Regex(
@@ -16,10 +17,8 @@ object LlmOutputParser {
             options = setOf(RegexOption.MULTILINE),
         )
     private val zeroWidthRegex = Regex("[\\u200B-\\u200D\\uFEFF]")
-    private val trailingCommaRegex = Regex(",\\s*([}\\]])")
-    private val quotedKeyRegex = Regex("'([^'\\r\\n]+)'\\s*:")
-    private val quotedValueAfterColonRegex = Regex(":\\s*'([^'\\r\\n]*)'")
-    private val quotedValueInArrayRegex = Regex("([\\[,])\\s*'([^'\\r\\n]*)'")
+    private val reasoningPrefix = Regex("""^<think>[\s\S]*?</think>\s*""", RegexOption.IGNORE_CASE)
+    private val jsonFence = Regex("""```(?:json)?[ \t]*\n\s*(?=[{\[])""", RegexOption.IGNORE_CASE)
 
     fun cleanLlmContent(text: String?): String {
         if (text == null) {
@@ -55,15 +54,19 @@ object LlmOutputParser {
             return null
         }
 
-        val candidates = linkedSetOf(cleaned)
-        extractFirstJsonBlock(cleaned)?.let { candidates.add(it) }
+        tryParse(cleaned)?.let { return it }
 
-        for (candidate in candidates) {
-            tryParse(candidate)?.let { return it }
-            tryParse(repairJson(candidate))?.let { return it }
-        }
+        val content = cleaned.replaceFirst(reasoningPrefix, "").trimStart()
+        val start =
+            if (content.startsWith('{') || content.startsWith('[')) {
+                0
+            } else {
+                jsonFence.find(content)?.range?.last?.plus(1)
+                    ?: content.indexOfFirst { it == '{' || it == '[' }
+            }
+        if (start < 0) return null
 
-        return null
+        return JsonRepair(content, start).parse()
     }
 
     fun parseJsonObject(rawText: String?): Map<String, Any?>? {
@@ -77,100 +80,8 @@ object LlmOutputParser {
         }
     }
 
-    private fun repairJson(candidate: String): String {
-        var repaired = candidate
-        repaired = repaired.replace('\u201C', '"').replace('\u201D', '"')
-        repaired = repaired.replace('\u2018', '\'').replace('\u2019', '\'')
-        repaired = trailingCommaRegex.replace(repaired, "$1")
-        repaired =
-            quotedKeyRegex.replace(repaired) { match ->
-                "\"${match.groupValues[1]}\":"
-            }
-        repaired =
-            quotedValueAfterColonRegex.replace(repaired) { match ->
-                ": \"${match.groupValues[1]}\""
-            }
-        repaired =
-            quotedValueInArrayRegex.replace(repaired) { match ->
-                "${match.groupValues[1]} \"${match.groupValues[2]}\""
-            }
-        repaired = repaired.replace(Regex("\\bNone\\b"), "null")
-        repaired = repaired.replace(Regex("\\bTrue\\b"), "true")
-        repaired = repaired.replace(Regex("\\bFalse\\b"), "false")
-        return repaired
-    }
-
     private fun tryParse(candidate: String): Any? =
         runCatching {
             mapper.readValue(candidate, Any::class.java)
         }.getOrNull()
-
-    private fun extractFirstJsonBlock(text: String): String? {
-        val objectStart = text.indexOf('{').takeIf { it >= 0 }
-        val arrayStart = text.indexOf('[').takeIf { it >= 0 }
-        val startIndex =
-            when {
-                objectStart == null -> arrayStart
-                arrayStart == null -> objectStart
-                else -> minOf(objectStart, arrayStart)
-            } ?: return null
-
-        val stack = ArrayDeque<Char>()
-        var inString = false
-        var stringQuote = '"'
-        var escaped = false
-
-        for (index in startIndex until text.length) {
-            val char = text[index]
-
-            if (inString) {
-                if (escaped) {
-                    escaped = false
-                    continue
-                }
-                if (char == '\\') {
-                    escaped = true
-                    continue
-                }
-                if (char == stringQuote) {
-                    inString = false
-                }
-                continue
-            }
-
-            if (char == '"' || char == '\'') {
-                inString = true
-                stringQuote = char
-                continue
-            }
-
-            when (char) {
-                '{',
-                '[',
-                -> {
-                    stack.addLast(char)
-                }
-
-                '}' -> {
-                    if (stack.isEmpty() || stack.last() != '{') {
-                        return null
-                    }
-                    stack.removeLast()
-                }
-
-                ']' -> {
-                    if (stack.isEmpty() || stack.last() != '[') {
-                        return null
-                    }
-                    stack.removeLast()
-                }
-            }
-
-            if (stack.isEmpty()) {
-                return text.substring(startIndex, index + 1)
-            }
-        }
-
-        return null
-    }
 }
