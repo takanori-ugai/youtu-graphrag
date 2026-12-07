@@ -46,7 +46,7 @@ internal fun pruneConstructionArtifacts(
         fun isOtherDataset(name: String): Boolean = datasetNames.any { other -> name == "$other.txt" || name.startsWith("${other}_") }
 
         val configuredChunks = configuredGraphs.map { it.resolveSibling("${it.fileName}.chunks.txt") }
-        val preserved = (configuredGraphs + configuredChunks + graphFile + chunkFile).map { it.realArtifactPath() }.toSet()
+        val preserved = (configuredGraphs + configuredChunks + listOf(graphFile, chunkFile)).map { it.realArtifactPath() }.toSet()
         for (entry in logsDir.entries()) {
             if (entry.name.startsWith(prefix) && entry.name.endsWith(".log") && !isOtherDataset(entry.name)) {
                 deleteArtifactTree(entry)
