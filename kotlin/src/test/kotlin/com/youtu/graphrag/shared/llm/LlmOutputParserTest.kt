@@ -38,12 +38,13 @@ class LlmOutputParserTest {
 
     @Test
     fun `recovers truncated extraction with unquoted keys and missing commas`() {
-        val raw = """
+        val raw =
+            """
             <think>Example: [irrelevant]</think>
             Result [draft]:
             ```json
             {triples: [[“Alice” "works_at", Acme Corporation], ["Bob", "joined", 'Acme Corporation']
-        """.trimIndent()
+            """.trimIndent()
 
         assertEquals(
             mapOf("triples" to listOf(listOf("Alice", "works_at", "Acme Corporation"), listOf("Bob", "joined", "Acme Corporation"))),

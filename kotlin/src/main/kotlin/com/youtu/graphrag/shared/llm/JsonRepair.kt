@@ -69,18 +69,19 @@ internal class JsonRepair(
     }
 
     private fun readKey(): String? {
-        if (current in quotes) return readString()
+        if (current in QUOTES) return readString()
         val start = position
         while (current?.let { it.isLetterOrDigit() || it in "_-." } == true) position++
         return text.substring(start, position).takeIf(String::isNotEmpty)
     }
 
     private fun readString(): String {
-        val closing = when (val opening = text[position++]) {
-            '“' -> '”'
-            '‘' -> '’'
-            else -> opening
-        }
+        val closing =
+            when (val opening = text[position++]) {
+                '“' -> '”'
+                '‘' -> '’'
+                else -> opening
+            }
         return buildString {
             while (position < text.length) {
                 val char = text[position++]
@@ -96,12 +97,30 @@ internal class JsonRepair(
 
     private fun readEscape(): String =
         when (val escaped = text[position++]) {
-            'b' -> "\b"
-            'f' -> "\u000c"
-            'n' -> "\n"
-            'r' -> "\r"
-            't' -> "\t"
-            '"', '\'', '/', '\\', '”', '’' -> escaped.toString()
+            'b' -> {
+                "\b"
+            }
+
+            'f' -> {
+                "\u000c"
+            }
+
+            'n' -> {
+                "\n"
+            }
+
+            'r' -> {
+                "\r"
+            }
+
+            't' -> {
+                "\t"
+            }
+
+            '"', '\'', '/', '\\', '”', '’' -> {
+                escaped.toString()
+            }
+
             'u' -> {
                 val code = text.substring(position, minOf(position + 4, text.length))
                 val value = code.takeIf { it.length == 4 }?.toIntOrNull(16)
@@ -112,12 +131,15 @@ internal class JsonRepair(
                     value.toChar().toString()
                 }
             }
-            else -> "\\$escaped"
+
+            else -> {
+                "\\$escaped"
+            }
         }
 
     private fun readBareValue(): Any? {
         val start = position
-        while (current?.let { it !in delimiters && it !in quotes } == true) position++
+        while (current?.let { it !in DELIMITERS && it !in QUOTES } == true) position++
         val token = text.substring(start, position).trim()
         return when (token.lowercase()) {
             "null", "none", "" -> null
@@ -136,7 +158,7 @@ internal class JsonRepair(
     }
 
     private companion object {
-        val quotes = setOf('"', '\'', '“', '‘')
-        const val delimiters = "{}[],:\n\r`"
+        val QUOTES = setOf('"', '\'', '“', '‘')
+        const val DELIMITERS = "{}[],:\n\r`"
     }
 }

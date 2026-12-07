@@ -67,9 +67,10 @@ class KTBuilderTest {
                 mode = "noagent",
                 config = createTestConfig(root = root, mode = "noagent"),
                 rootDir = root,
-                llmClient = object : LlmClient {
-                    override fun complete(prompt: String): String = """{triples: [["Alice", "works_at", "Acme"]"""
-                },
+                llmClient =
+                    object : LlmClient {
+                        override fun complete(prompt: String): String = """{triples: [["Alice", "works_at", "Acme"]"""
+                    },
             )
 
         val relationships = builder.buildKnowledgeGraph(corpusPath.pathString)

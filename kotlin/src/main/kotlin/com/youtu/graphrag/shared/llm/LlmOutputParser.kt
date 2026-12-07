@@ -61,7 +61,11 @@ object LlmOutputParser {
             if (content.startsWith('{') || content.startsWith('[')) {
                 0
             } else {
-                jsonFence.find(content)?.range?.last?.plus(1)
+                jsonFence
+                    .find(content)
+                    ?.range
+                    ?.last
+                    ?.plus(1)
                     ?: content.indexOfFirst { it == '{' || it == '[' }
             }
         if (start < 0) return null
