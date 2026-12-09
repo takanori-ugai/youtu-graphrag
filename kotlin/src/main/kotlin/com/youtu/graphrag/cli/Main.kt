@@ -8,6 +8,11 @@ import com.youtu.graphrag.server.api.QuestionAnsweringService
 import com.youtu.graphrag.shared.config.ConfigManager
 import com.youtu.graphrag.shared.config.ConfigProvider
 import com.youtu.graphrag.shared.constructor.KTBuilder
+import com.youtu.graphrag.shared.io.constructionChunkPath
+import com.youtu.graphrag.shared.io.pruneConstructionArtifacts
+import com.youtu.graphrag.shared.io.publishFilePair
+import com.youtu.graphrag.shared.io.withArtifactLock
+import com.youtu.graphrag.shared.io.withStagedFile
 import com.youtu.graphrag.shared.llm.LlmClient
 import com.youtu.graphrag.shared.llm.LlmClientFactory
 import com.youtu.graphrag.shared.retriever.IrcotPromptSource
@@ -19,10 +24,7 @@ import picocli.CommandLine.Option
 import java.nio.file.Path
 import java.util.Locale
 import kotlin.io.path.createDirectories
-import kotlin.io.path.deleteIfExists
 import kotlin.io.path.exists
-import kotlin.io.path.isDirectory
-import kotlin.io.path.listDirectoryEntries
 import kotlin.system.exitProcess
 import kotlin.system.measureTimeMillis
 
@@ -83,8 +85,9 @@ class MainCommand(
         applyOverridesIfPresent(config)
         setupEnvironment(config)
 
-        runConstructorWorkflow(config)
+        val failedBuilds = runConstructorWorkflow(config)
         runRetrievalWorkflow(config)
+        check(failedBuilds.isEmpty()) { "Graph construction failed for ${failedBuilds.joinToString()}" }
     }
 
     private fun applyOverridesIfPresent(config: ConfigManager) {
@@ -98,7 +101,7 @@ class MainCommand(
         } catch (error: Exception) {
             throw CommandLine.ParameterException(
                 CommandLine(this),
-                "Invalid JSON in --override argument: ${error.message}",
+                "Invalid --override argument: ${error.message}",
                 error,
             )
         }
@@ -114,18 +117,18 @@ class MainCommand(
         logger.info { "Datasets: ${datasets.joinToString(", ")}" }
     }
 
-    private fun runConstructorWorkflow(config: ConfigManager) {
+    private fun runConstructorWorkflow(config: ConfigManager): List<String> {
         if (!config.triggers.constructorTrigger) {
             logger.info { "Constructor workflow disabled by triggers.constructor_trigger=false" }
-            return
+            return emptyList()
         }
 
         logger.info { "Starting knowledge graph construction..." }
+        val failures = mutableListOf<String>()
         datasets.forEach { datasetName ->
             try {
                 val datasetConfig = config.getDatasetConfig(datasetName)
                 logger.info { "Building knowledge graph for dataset: $datasetName" }
-                clearCacheFiles(datasetName, config)
 
                 val builder =
                     KTBuilder(
@@ -133,13 +136,42 @@ class MainCommand(
                         schemaPath = datasetConfig.schemaPath,
                         mode = config.construction.mode,
                         config = config,
+                        llmClient = llmClient,
                     )
-                builder.buildKnowledgeGraph(datasetConfig.corpusPath)
+                builder.buildKnowledgeGraph(datasetConfig.corpusPath, datasetConfig.graphOutput)
+                val graphsDir = resolvePath(config.output.graphsDir)
+                val chunksDir = resolvePath(config.output.chunksDir)
+                val defaultGraph = graphsDir.resolve("${datasetName}_new.json")
+                val graphFile = datasetConfig.graphOutput.takeIf { it.isNotBlank() }?.let(::resolvePath) ?: defaultGraph
+                runCatching {
+                    pruneConstructionArtifacts(
+                        dataset = sanitizeDatasetName(datasetName),
+                        graphFile = graphFile,
+                        chunkFile = constructionChunkPath(defaultGraph, chunksDir.resolve("$datasetName.txt"), graphFile),
+                        graphsDir = graphsDir,
+                        chunksDir = chunksDir,
+                        logsDir = resolvePath(config.output.logsDir),
+                        cache = resolvePath(config.retrieval.cacheDir).resolve(sanitizeDatasetName(datasetName)),
+                        uploadedDir = resolvePath("data/uploaded"),
+                        configuredDatasets = config.datasets.keys,
+                        configuredGraphs =
+                            config.datasets.values
+                                .mapNotNull { dataset ->
+                                    dataset.graphOutput.takeIf { it.isNotBlank() }?.let(::resolvePath)
+                                }.toSet(),
+                    )
+                }.onFailure { logger.warn(it) { "Failed to remove stale artifacts for '$datasetName'" } }
                 logger.info { "Successfully built knowledge graph for dataset: $datasetName" }
+            } catch (error: InterruptedException) {
+                throw error
+            } catch (error: java.util.concurrent.CancellationException) {
+                throw error
             } catch (error: Exception) {
+                failures.add(datasetName)
                 logger.error(error) { "Failed to build knowledge graph for dataset: $datasetName" }
             }
         }
+        return failures
     }
 
     private fun runRetrievalWorkflow(config: ConfigManager) {
@@ -170,16 +202,20 @@ class MainCommand(
 
                 val qaResults =
                     runBlocking {
+                        var preparedDatasetCache: com.youtu.graphrag.server.api.PreparedQaDataset? = null
                         val results = mutableListOf<Map<String, Any?>>()
                         qaItems.forEachIndexed { index, qaItem ->
                             try {
+                                val preparedDataset =
+                                    preparedDatasetCache
+                                        ?: qaService.prepareDataset(datasetName).also { preparedDatasetCache = it }
                                 var responseAnswer = ""
                                 lateinit var answered: com.youtu.graphrag.server.api.contracts.QuestionResponse
                                 val elapsedMs =
                                     measureTimeMillis {
                                         answered =
                                             qaService.answerQuestion(
-                                                datasetName = datasetName,
+                                                dataset = preparedDataset,
                                                 question = qaItem.question,
                                             )
                                         responseAnswer = answered.answer
@@ -297,11 +333,8 @@ class MainCommand(
                 val sanitizedName = sanitizeDatasetName(datasetName)
                 val logsDir = resolvePath(config.output.logsDir).also { it.createDirectories() }
                 val outputFile = logsDir.resolve("${sanitizedName}_qa_results.json")
-                objectMapper.writerWithDefaultPrettyPrinter().writeValue(outputFile.toFile(), qaResults)
-                logger.info { "Saved QA results for '$datasetName' to $outputFile" }
                 val summaryFile = logsDir.resolve("${sanitizedName}_qa_summary.json")
-                objectMapper.writerWithDefaultPrettyPrinter().writeValue(
-                    summaryFile.toFile(),
+                val summary =
                     mapOf(
                         "dataset" to datasetName,
                         "mode" to config.triggers.mode,
@@ -322,8 +355,18 @@ class MainCommand(
                             } else {
                                 null
                             },
-                    ),
-                )
+                    )
+                withStagedFile(outputFile) { stagedResults ->
+                    withStagedFile(summaryFile) { stagedSummary ->
+                        val writer = objectMapper.writerWithDefaultPrettyPrinter()
+                        writer.writeValue(stagedResults.toFile(), qaResults)
+                        writer.writeValue(stagedSummary.toFile(), summary)
+                        withArtifactLock(outputFile) {
+                            publishFilePair(stagedResults, outputFile, stagedSummary, summaryFile)
+                        }
+                    }
+                }
+                logger.info { "Saved QA results for '$datasetName' to $outputFile" }
                 logger.info { "Saved QA summary for '$datasetName' to $summaryFile" }
             } catch (error: Exception) {
                 logger.error(error) { "Retrieval workflow failed for dataset '$datasetName'" }
@@ -331,56 +374,12 @@ class MainCommand(
         }
     }
 
-    private fun clearCacheFiles(
-        datasetName: String,
-        config: ConfigManager,
-    ) {
-        val sanitizedName = sanitizeDatasetName(datasetName)
-        deleteRecursivelyIfExists(resolvePath(config.retrieval.cacheDir).resolve(sanitizedName))
-        deleteRecursivelyIfExists(resolvePath(config.output.chunksDir).resolve("$sanitizedName.txt"))
-        deleteRecursivelyIfExists(resolvePath(config.output.graphsDir).resolve("${sanitizedName}_new.json"))
-
-        deleteDatasetPrefixEntries(resolvePath(config.output.logsDir), datasetName)
-        deleteDatasetPrefixEntries(resolvePath(config.output.chunksDir), datasetName)
-        deleteDatasetPrefixEntries(resolvePath(config.output.graphsDir), datasetName)
-    }
-
-    private fun deleteDatasetPrefixEntries(
-        directory: Path,
-        datasetName: String,
-    ) {
-        if (!directory.exists() || !directory.isDirectory()) {
-            return
-        }
-
-        val prefix = "${sanitizeDatasetName(datasetName)}_"
-        directory.listDirectoryEntries().forEach { entry ->
-            if (entry.fileName.toString().startsWith(prefix)) {
-                deleteRecursivelyIfExists(entry)
-            }
-        }
-    }
-
     private fun sanitizeDatasetName(name: String): String =
         name
-            .replace(Regex("[^a-zA-Z0-9._-]"), "_")
+            .replace(Regex("""[^\p{L}\p{N}._-]"""), "_")
             .replace(Regex("\\.+"), ".")
             .trim { it == '.' || it == '_' || it == '-' }
             .ifBlank { "default_dataset" }
-
-    private fun deleteRecursivelyIfExists(path: Path) {
-        if (!path.exists()) {
-            return
-        }
-
-        if (path.isDirectory()) {
-            path.listDirectoryEntries().forEach { child ->
-                deleteRecursivelyIfExists(child)
-            }
-        }
-
-        path.deleteIfExists()
-    }
 
     private fun resolvePath(path: String): Path {
         val candidate = Path.of(path)
@@ -397,75 +396,41 @@ class MainCommand(
             return EvalOutcome(result = null, method = "skipped_no_reference")
         }
 
-        val llmEval = evaluateWithLlm(question = question, referenceAnswer = reference, generatedAnswer = generatedAnswer)
-        if (llmEval != null) {
-            return EvalOutcome(result = llmEval, method = "llm")
+        return try {
+            EvalOutcome(result = evaluateWithLlm(question, reference, generatedAnswer), method = "llm")
+        } catch (error: java.util.concurrent.CancellationException) {
+            throw error
+        } catch (error: InterruptedException) {
+            throw error
+        } catch (error: Exception) {
+            logger.warn(error) { "Answer evaluation failed" }
+            EvalOutcome(result = null, method = "llm_unavailable")
         }
-
-        val normalizedReference = normalizeForEval(reference)
-        val normalizedGenerated = normalizeForEval(generatedAnswer)
-        if (normalizedReference.isBlank() || normalizedGenerated.isBlank()) {
-            return EvalOutcome(result = "0", method = "heuristic")
-        }
-
-        val result =
-            if (
-                normalizedReference == normalizedGenerated ||
-                normalizedGenerated.contains(normalizedReference) ||
-                normalizedReference.contains(normalizedGenerated)
-            ) {
-                "1"
-            } else {
-                "0"
-            }
-        return EvalOutcome(result = result, method = "heuristic")
     }
 
     private fun evaluateWithLlm(
         question: String,
         referenceAnswer: String,
         generatedAnswer: String,
-    ): String? {
+    ): String {
+        // The Python evaluator returns its raw label and counts only the exact label "1" as correct.
         val prompt =
             """
             You are an expert evaluator. Your task is to determine if the predicted answer is correct based on the question and gold answer.
             The criteria should be reasonable, not too strict or too lenient.
 
-            Question: $question
-            Gold Answer: $referenceAnswer
-            Predicted Answer: $generatedAnswer
+            Question: {question}
+            Gold Answer: {reference}
+            Predicted Answer: {answer}
 
             Return only "1" (correct) or "0" (incorrect):
-            """.trimIndent()
-
-        val llmOutput =
-            runCatching { llmClient.complete(prompt).trim() }.getOrElse { error ->
-                logger.warn(error) { "LLM evaluator call failed; falling back to heuristic evaluation." }
-                return null
+            """.trimIndent().lineSequence().joinToString(separator = "\n", prefix = "\n", postfix = "\n        ") { line ->
+                "        " + line
             }
-        if (llmOutput.isBlank()) {
-            return null
-        }
-
-        val exactToken = Regex("\\b[01]\\b").find(llmOutput)?.value
-        if (exactToken != null) {
-            return exactToken
-        }
-        return if ("1" in llmOutput && "0" !in llmOutput) {
-            "1"
-        } else if ("0" in llmOutput && "1" !in llmOutput) {
-            "0"
-        } else {
-            null
-        }
+        val fields = mapOf("question" to question, "reference" to referenceAnswer, "answer" to generatedAnswer)
+        val rendered = Regex("""\{(question|reference|answer)}""").replace(prompt) { fields.getValue(it.groupValues[1]) }
+        return if (llmClient.complete(rendered).trim() == "1") "1" else "0"
     }
-
-    private fun normalizeForEval(text: String): String =
-        text
-            .lowercase()
-            .replace(Regex("[^a-z0-9\\s]"), " ")
-            .replace(Regex("\\s+"), " ")
-            .trim()
 }
 
 internal fun loadQaItems(

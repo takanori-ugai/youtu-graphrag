@@ -1,6 +1,9 @@
 package com.youtu.graphrag.shared.constructor
 
+import com.fasterxml.jackson.core.JsonProcessingException
 import com.fasterxml.jackson.core.type.TypeReference
+import com.fasterxml.jackson.core.util.DefaultPrettyPrinter
+import com.fasterxml.jackson.core.util.Separators
 import com.fasterxml.jackson.databind.JsonNode
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.module.kotlin.registerKotlinModule
@@ -9,27 +12,37 @@ import com.knuddels.jtokkit.api.Encoding
 import com.knuddels.jtokkit.api.EncodingType
 import com.knuddels.jtokkit.api.IntArrayList
 import com.youtu.graphrag.shared.config.ConfigManager
+import com.youtu.graphrag.shared.graph.GraphArtifactCodec
 import com.youtu.graphrag.shared.graph.GraphNode
 import com.youtu.graphrag.shared.graph.GraphRelationship
+import com.youtu.graphrag.shared.io.constructionChunkPath
+import com.youtu.graphrag.shared.io.publishFilePair
+import com.youtu.graphrag.shared.io.withArtifactLock
+import com.youtu.graphrag.shared.io.withConstructionLock
+import com.youtu.graphrag.shared.io.withStagedFile
+import com.youtu.graphrag.shared.io.writeAtomically
 import com.youtu.graphrag.shared.llm.LlmClient
 import com.youtu.graphrag.shared.llm.LlmClientFactory
 import com.youtu.graphrag.shared.llm.LlmOutputParser
+import com.youtu.graphrag.shared.retriever.RetrieverEmbedderFactory
 import com.youtu.graphrag.shared.treecomm.FastTreeComm
 import com.youtu.graphrag.shared.treecomm.TreeCommOptions
 import io.github.oshai.kotlinlogging.KotlinLogging
 import java.nio.file.Files
 import java.nio.file.Path
-import java.nio.file.StandardOpenOption
 import java.security.MessageDigest
 import java.util.Base64
-import kotlin.io.path.createDirectories
+import java.util.IdentityHashMap
+import java.util.concurrent.Callable
+import java.util.concurrent.CancellationException
+import java.util.concurrent.Executors
 import kotlin.io.path.exists
 import kotlin.math.max
 import kotlin.math.min
 
 private data class ChunkRecord(
     val id: String,
-    val title: String,
+    val documentIndex: Int,
     val text: String,
 )
 
@@ -46,11 +59,7 @@ private data class ExtractionPayload(
     val newSchemaTypes: Map<String, List<String>>,
 )
 
-private data class EntityTripleKey(
-    val source: String,
-    val relation: String,
-    val target: String,
-)
+private typealias EntityEdges = IdentityHashMap<GraphNode, IdentityHashMap<GraphNode, MutableSet<String>>>
 
 class KTBuilder(
     private val datasetName: String,
@@ -59,15 +68,36 @@ class KTBuilder(
     private val config: ConfigManager,
     private val rootDir: Path = Path.of("."),
     private val llmClient: LlmClient = LlmClientFactory.fromEnvironment(),
+    private val evolveSchema: Boolean = true,
 ) {
+    internal var extractionExecutorFactory: (Int) -> java.util.concurrent.ExecutorService = Executors::newFixedThreadPool
+
     private val logger = KotlinLogging.logger {}
     private val mapper = ObjectMapper().registerKotlinModule()
     private val schemaFile: Path = resolvePath(schemaPath)
-    private var schema: MutableMap<String, Any?> = loadSchema(schemaFile)
-    private var llmExtractionDisabled = false
+    private val schemaLock = SCHEMA_LOCKS[Math.floorMod(schemaFile.toAbsolutePath().normalize().hashCode(), SCHEMA_LOCKS.size)]
+    private val promptJsonWriter =
+        mapper.writer(
+            DefaultPrettyPrinter(
+                Separators
+                    .createDefaultInstance()
+                    .withObjectFieldValueSpacing(Separators.Spacing.AFTER)
+                    .withObjectEntrySpacing(Separators.Spacing.AFTER)
+                    .withArrayValueSpacing(Separators.Spacing.AFTER)
+                    .withObjectEmptySeparator("")
+                    .withArrayEmptySeparator(""),
+            ).withObjectIndenter(DefaultPrettyPrinter.NopIndenter.instance)
+                .withArrayIndenter(DefaultPrettyPrinter.NopIndenter.instance),
+        )
+
+    @Volatile
+    private var schema: Map<String, Any?> = loadSchema(schemaFile).orEmpty()
     private val tokenizer: Encoding = TOKENIZER_REGISTRY.getEncoding(EncodingType.CL100K_BASE)
 
-    fun buildKnowledgeGraph(corpusPath: String): List<GraphRelationship> {
+    fun buildKnowledgeGraph(
+        corpusPath: String,
+        graphOutputPath: String? = null,
+    ): List<GraphRelationship> {
         require(datasetName.isNotBlank()) { "datasetName must not be blank" }
         require(schemaPath.isNotBlank()) { "schemaPath must not be blank" }
         require(corpusPath.isNotBlank()) { "corpusPath must not be blank" }
@@ -76,12 +106,41 @@ class KTBuilder(
         val corpusFile = resolvePath(corpusPath)
         require(corpusFile.exists()) { "Corpus file not found: $corpusFile" }
 
-        val documents = loadDocuments(corpusFile)
-        val chunks = createChunks(documents)
+        val graphFile =
+            graphOutputPath?.takeIf { it.isNotBlank() }?.let(::resolveOutputPath)
+                ?: resolveOutputPath(config.output.graphsDir).resolve("${datasetName}_new.json")
+        val chunkFile =
+            constructionChunkPath(
+                resolveOutputPath(config.output.graphsDir).resolve("${datasetName}_new.json"),
+                resolveOutputPath(config.output.chunksDir).resolve("$datasetName.txt"),
+                graphFile,
+            )
+        val inputs = listOf(schemaFile, corpusFile)
 
-        writeChunksFile(chunks)
+        fun samePath(
+            left: Path,
+            right: Path,
+        ): Boolean =
+            left.toFile().canonicalFile == right.toFile().canonicalFile ||
+                (Files.exists(left) && Files.exists(right) && Files.isSameFile(left, right))
+        require(!samePath(graphFile, chunkFile)) { "Graph and chunk outputs must use different paths" }
+        require(listOf(graphFile, chunkFile).none { output -> inputs.any { samePath(output, it) } }) {
+            "Graph and chunk outputs must not overwrite the schema or corpus"
+        }
+        schema = loadSchema(schemaFile).orEmpty()
+        val chunks = createChunks(loadDocuments(corpusFile))
         val relationships = buildRelationships(chunks)
-        writeGraphFile(relationships)
+        withStagedFile(chunkFile) { stagedChunks ->
+            withStagedFile(graphFile) { stagedGraph ->
+                writeChunksFile(chunks, stagedChunks)
+                GraphArtifactCodec.write(stagedGraph, graphFile, relationships, mapper)
+                withConstructionLock(resolveOutputPath(config.output.graphsDir)) {
+                    withArtifactLock(chunkFile) {
+                        publishFilePair(stagedChunks, chunkFile, stagedGraph, graphFile)
+                    }
+                }
+            }
+        }
 
         logger.info {
             "Knowledge graph built for '$datasetName' with ${relationships.size} relation(s) and ${chunks.size} chunk(s)"
@@ -90,7 +149,7 @@ class KTBuilder(
         return relationships
     }
 
-    private fun loadSchema(schemaFile: Path): MutableMap<String, Any?> {
+    private fun loadSchema(schemaFile: Path): MutableMap<String, Any?>? {
         if (!schemaFile.exists()) {
             return mutableMapOf()
         }
@@ -98,52 +157,44 @@ class KTBuilder(
         return runCatching {
             mapper.readValue(schemaFile.toFile(), object : TypeReference<MutableMap<String, Any?>>() {})
         }.getOrElse { error ->
-            logger.warn(error) { "Failed to read schema file '$schemaFile'. Using empty schema." }
-            mutableMapOf()
+            logger.warn(error) { "Failed to read schema file '$schemaFile'." }
+            null
         }
     }
 
-    private fun loadDocuments(corpusFile: Path): List<Map<String, Any?>> {
-        val root = mapper.readTree(corpusFile.toFile())
-
-        return when {
-            root.isArray -> {
-                root.mapIndexedNotNull { index, node -> toDocumentMap(index, node) }
+    private fun loadDocuments(corpusFile: Path): List<String> {
+        val contents = Files.readString(corpusFile)
+        val root =
+            try {
+                mapper.readTree(contents)
+            } catch (error: JsonProcessingException) {
+                val repaired = LlmOutputParser.parseJsonValue(contents) ?: throw error
+                mapper.valueToTree<JsonNode>(repaired)
             }
 
-            root.isObject -> {
-                listOf(mapper.convertValue(root, object : TypeReference<Map<String, Any?>>() {}))
-            }
-
-            root.isTextual -> {
-                listOf(
-                    mapOf(
-                        "title" to "document_0",
-                        "text" to root.asText(),
-                    ),
-                )
-            }
-
-            else -> {
-                emptyList()
-            }
-        }
+        return if (root.isArray) root.map { documentText(it).orEmpty() } else listOfNotNull(documentText(root))
     }
 
-    private fun toDocumentMap(
-        index: Int,
-        node: JsonNode,
-    ): Map<String, Any?>? =
+    private fun documentText(node: JsonNode): String? =
         when {
             node.isObject -> {
-                mapper.convertValue(node, object : TypeReference<Map<String, Any?>>() {})
+                val title =
+                    node
+                        .path("title")
+                        .takeIf { it.isTextual }
+                        ?.asText()
+                        .orEmpty()
+                val text =
+                    node
+                        .path("text")
+                        .takeIf { it.isTextual }
+                        ?.asText()
+                        .orEmpty()
+                "$title $text".trim()
             }
 
             node.isTextual -> {
-                mapOf(
-                    "title" to "document_$index",
-                    "text" to node.asText(),
-                )
+                node.asText()
             }
 
             else -> {
@@ -151,54 +202,27 @@ class KTBuilder(
             }
         }
 
-    private fun createChunks(documents: List<Map<String, Any?>>): List<ChunkRecord> {
-        val chunkRecords = mutableListOf<ChunkRecord>()
+    private fun createChunks(documents: List<String>): List<ChunkRecord> {
         val skipChunking = datasetName in config.construction.datasetsNoChunk
 
-        documents.forEachIndexed { documentIndex, rawDocument ->
-            val originalTitle =
-                rawDocument["title"]
-                    ?.toString()
-                    ?.trim()
-                    .orEmpty()
-            val title =
-                originalTitle
-                    .ifBlank { "document_$documentIndex" }
-            val text = rawDocument["text"]?.toString()?.trim().orEmpty()
-            if (text.isBlank()) {
-                return@forEachIndexed
-            }
-
-            val chunkInput =
-                listOfNotNull(
-                    originalTitle.takeIf { it.isNotBlank() },
-                    text,
-                ).joinToString(" ")
+        return documents.flatMapIndexed { documentIndex, document ->
+            if (document.isBlank()) return@flatMapIndexed emptyList()
             val chunkTexts =
                 if (skipChunking) {
-                    listOf(chunkInput)
+                    listOf(document)
                 } else {
                     splitTextWithOverlap(
-                        text = chunkInput,
+                        text = document,
                         chunkSize = config.construction.chunkSize,
                         overlap = config.construction.overlap,
                         minTailTokens = config.construction.minTailTokens,
                     )
                 }
 
-            chunkTexts.forEachIndexed { chunkIndex, chunkText ->
-                val chunkId = buildChunkId(documentIndex, chunkIndex, chunkText)
-                chunkRecords.add(
-                    ChunkRecord(
-                        id = chunkId,
-                        title = title,
-                        text = chunkText,
-                    ),
-                )
+            chunkTexts.mapIndexed { chunkIndex, chunkText ->
+                ChunkRecord(buildChunkId(documentIndex, chunkIndex, chunkText), documentIndex, chunkText)
             }
         }
-
-        return chunkRecords
     }
 
     private fun splitTextWithOverlap(
@@ -218,8 +242,7 @@ class KTBuilder(
                 return@runCatching listOf(text)
             }
 
-            val normalizedOverlap = min(max(0, overlap), normalizedChunkSize - 1)
-            val step = (normalizedChunkSize - normalizedOverlap).coerceAtLeast(1)
+            val step = (normalizedChunkSize - overlap.coerceAtLeast(0)).takeIf { it > 0 } ?: normalizedChunkSize
             val windows = mutableListOf<Pair<Int, Int>>()
 
             var start = 0
@@ -264,8 +287,9 @@ class KTBuilder(
                     tokenSpan.add(tokenArray[tokenIndex])
                 }
 
-                val chunk = tokenizer.decode(tokenSpan).trim()
-                if (tokenSpanLength < 5 || chunk.length < 5) {
+                val chunk = tokenizer.decode(tokenSpan)
+                val visibleChunk = chunk.trim()
+                if (tokenSpanLength < 5 || visibleChunk.codePointCount(0, visibleChunk.length) < 5) {
                     null
                 } else {
                     chunk
@@ -292,8 +316,7 @@ class KTBuilder(
             return listOf(text)
         }
 
-        val normalizedOverlap = min(max(0, overlap), chunkSize - 1)
-        val step = (chunkSize - normalizedOverlap).coerceAtLeast(1)
+        val step = (chunkSize - overlap.coerceAtLeast(0)).takeIf { it > 0 } ?: chunkSize
         val windows = mutableListOf<Pair<Int, Int>>()
 
         var start = 0
@@ -353,14 +376,12 @@ class KTBuilder(
     private fun buildRelationships(chunks: List<ChunkRecord>): List<GraphRelationship> {
         val relationships = mutableListOf<GraphRelationship>()
         val entityByName = linkedMapOf<String, GraphNode>()
-        val seenEntityTriples = linkedSetOf<EntityTripleKey>()
+        val seenEntityTriples = EntityEdges()
 
-        chunks.forEach { chunk ->
-            val extraction = extractChunkKnowledge(chunk.text)
-            if (mode == "agent") {
-                updateSchemaWithNewTypes(extraction.newSchemaTypes)
-            }
-
+        var successful = 0
+        extractDocuments(chunks) { chunk, extraction ->
+            successful++
+            if (mode == "agent" && evolveSchema) updateSchemaWithNewTypes(extraction.newSchemaTypes)
             val extractedCount =
                 addExtractionRelationships(
                     chunk = chunk,
@@ -374,24 +395,77 @@ class KTBuilder(
             }
         }
 
-        addCommunityRelationships(
-            relationships = relationships,
-            entityByName = entityByName,
-        )
-        return relationships
+        check(chunks.isEmpty() || successful > 0) { "Extraction failed for all chunks in '$datasetName'" }
+        if (successful < chunks.size) {
+            logger.warn { "Publishing successful extractions for $successful of ${chunks.size} chunks in '$datasetName'." }
+        }
+        addCommunityRelationships(relationships)
+        return groupRelationshipsByEndpoints(relationships)
     }
 
-    private fun addCommunityRelationships(
-        relationships: MutableList<GraphRelationship>,
-        entityByName: Map<String, GraphNode>,
-    ) {
-        val entityRelationships =
-            relationships.filter { relationship ->
-                relationship.startNode.label == "entity" && relationship.endNode.label == "entity"
+    private fun groupRelationshipsByEndpoints(relationships: List<GraphRelationship>): List<GraphRelationship> {
+        val nodeOrder = mutableListOf<GraphNode>()
+        val outgoing = IdentityHashMap<GraphNode, MutableList<GraphRelationship>>()
+
+        fun outgoingEdges(node: GraphNode): MutableList<GraphRelationship> =
+            outgoing.getOrPut(node) {
+                nodeOrder.add(node)
+                mutableListOf()
             }
-        if (entityRelationships.isEmpty()) {
+
+        relationships.forEach { relationship ->
+            outgoingEdges(relationship.startNode).add(relationship)
+            outgoingEdges(relationship.endNode)
+        }
+        return nodeOrder.flatMap { source ->
+            val targetOrder = mutableListOf<GraphNode>()
+            val byTarget = IdentityHashMap<GraphNode, MutableList<GraphRelationship>>()
+            outgoing.getValue(source).forEach { relationship ->
+                val target = relationship.endNode
+                byTarget
+                    .getOrPut(target) {
+                        targetOrder.add(target)
+                        mutableListOf()
+                    }.add(relationship)
+            }
+            targetOrder.flatMap(byTarget::getValue)
+        }
+    }
+
+    private fun extractDocuments(
+        chunks: List<ChunkRecord>,
+        apply: (ChunkRecord, ExtractionPayload) -> Unit,
+    ) {
+        val workers = minOf(chunks.size, config.construction.maxWorkers, Runtime.getRuntime().availableProcessors() + 4)
+        if (workers <= 1 || (mode == "agent" && evolveSchema)) {
+            chunks.forEach { chunk -> extractChunkKnowledge(chunk.text)?.let { apply(chunk, it) } }
             return
         }
+
+        val executor = extractionExecutorFactory(workers)
+        try {
+            val remaining = chunks.iterator()
+            val pending = ArrayDeque<Pair<ChunkRecord, java.util.concurrent.Future<ExtractionPayload?>>>()
+
+            fun submitNext() {
+                if (!remaining.hasNext()) return
+                val chunk = remaining.next()
+                pending.addLast(chunk to executor.submit(Callable { extractChunkKnowledge(chunk.text) }))
+            }
+            repeat(workers) { submitNext() }
+            while (pending.isNotEmpty()) {
+                val (chunk, future) = pending.removeFirst()
+                val extraction = future.get()
+                submitNext()
+                if (extraction != null) apply(chunk, extraction)
+            }
+        } finally {
+            executor.shutdownNow()
+        }
+    }
+
+    private fun addCommunityRelationships(relationships: MutableList<GraphRelationship>) {
+        if (relationships.isEmpty()) return
 
         val maxCommunities = config.treeComm.maxTotalCommunities.coerceAtLeast(1)
         val treeCommOptions =
@@ -406,47 +480,36 @@ class KTBuilder(
                 summaryMaxWords = config.treeComm.summaryMaxWords,
             )
         val communities =
-            FastTreeComm(llmClient)
-                .detectCommunities(
-                    relationships = entityRelationships,
-                    options = treeCommOptions,
-                )
+            FastTreeComm(
+                llmClient = llmClient,
+                embedder =
+                    config.treeComm.embeddingModel
+                        .takeUnless { it in FastTreeComm.MINILM_MODEL_NAMES }
+                        ?.let { RetrieverEmbedderFactory.fromConfig(config, explicitModelName = it) },
+            ).findCommunities(
+                relationships = relationships,
+                options = treeCommOptions,
+                identifyByInstance = true,
+            )
 
-        communities.forEachIndexed { index, community ->
-            val members =
-                (community["nodes"] as? List<*>)
-                    .orEmpty()
-                    .mapNotNull { value -> value?.toString()?.trim()?.takeIf { it.isNotBlank() } }
-                    .distinct()
-            if (members.size < 2) {
-                return@forEachIndexed
-            }
+        communities.forEach { community ->
+            if (community.members.size < 2) return@forEach
 
-            val communityId = community["community_id"]?.toString().orEmpty().ifBlank { "community_${index + 1}" }
             val communityNode =
                 GraphNode(
                     label = "community",
                     properties =
                         mapOf(
-                            "name" to community["name"]?.toString().orEmpty().ifBlank { "Community_${index + 1}" },
-                            "description" to
-                                community["summary"]?.toString().orEmpty().ifBlank {
-                                    "Community of ${members.size} members"
-                                },
-                            "community_id" to communityId,
-                            "node_count" to members.size.toString(),
-                            "edge_count" to community["edge_count"]?.toString().orEmpty(),
-                            "members" to members,
+                            "name" to community.name,
+                            "description" to (community.summary ?: "Community of ${community.members.size} members"),
+                            "community_id" to community.id,
+                            "node_count" to community.members.size.toString(),
+                            "edge_count" to community.edgeCount.toString(),
+                            "members" to community.members.map { it.properties.getValue("name") },
                         ),
                 )
 
-            members.forEach { memberName ->
-                val memberNode =
-                    entityByName[memberName]
-                        ?: GraphNode(
-                            label = "entity",
-                            properties = mapOf("name" to memberName),
-                        )
+            community.members.forEach { memberNode ->
                 relationships.add(
                     GraphRelationship(
                         startNode = memberNode,
@@ -456,14 +519,8 @@ class KTBuilder(
                 )
             }
 
-            val keywords =
-                (community["keywords"] as? List<*>)
-                    .orEmpty()
-                    .mapNotNull { value -> value?.toString()?.trim()?.takeIf { it.isNotBlank() } }
-                    .distinct()
-
-            keywords.forEach { keywordName ->
-                val keywordEntity = entityByName[keywordName] ?: return@forEach
+            community.keywords.forEach { keywordEntity ->
+                val keywordName = keywordEntity.properties.getValue("name")
                 val keywordNode =
                     GraphNode(
                         label = "keyword",
@@ -494,21 +551,25 @@ class KTBuilder(
         }
     }
 
-    private fun extractChunkKnowledge(chunkText: String): ExtractionPayload {
-        if (llmExtractionDisabled) {
-            return emptyExtractionPayload()
-        }
-
+    private fun extractChunkKnowledge(chunkText: String): ExtractionPayload? {
         val prompt = renderConstructionPrompt(chunkText)
-        val llmResponse = llmClient.complete(prompt)
+        val llmResponse =
+            try {
+                llmClient.complete(prompt)
+            } catch (error: CancellationException) {
+                throw error
+            } catch (error: InterruptedException) {
+                throw error
+            } catch (error: Exception) {
+                logger.warn(error) { "LLM extraction failed for a chunk in '$datasetName'." }
+                return null
+            }
         if (llmResponse.isBlank()) {
-            llmExtractionDisabled = true
-            logger.warn { "Disabling constructor LLM extraction for '$datasetName' after empty completion response." }
-            return emptyExtractionPayload()
+            return null
         }
         val parsed = LlmOutputParser.parseJsonObject(llmResponse)
         if (parsed == null) {
-            return emptyExtractionPayload()
+            return null
         }
 
         return ExtractionPayload(
@@ -520,58 +581,35 @@ class KTBuilder(
     }
 
     private fun renderConstructionPrompt(chunkText: String): String {
-        val schemaJson =
-            runCatching { mapper.writeValueAsString(schema) }
-                .getOrElse { "{}" }
-        val promptCandidates = constructionPromptCandidates()
-
-        promptCandidates.forEach { promptType ->
-            val template = config.prompts["construction"]?.get(promptType) ?: return@forEach
-            val rendered =
-                runCatching {
-                    config.getPromptFormatted(
-                        category = "construction",
-                        promptType = promptType,
-                        variables =
-                            mapOf(
-                                "schema" to schemaJson,
-                                "chunk" to chunkText,
-                            ),
-                    )
-                }.getOrElse {
-                    template
-                        .replace("{schema}", schemaJson)
-                        .replace("{chunk}", chunkText)
-                }
-            return rendered
-        }
-
-        return inlineFallbackPrompt(schemaJson = schemaJson, chunkText = chunkText)
-    }
-
-    private fun constructionPromptCandidates(): List<String> {
+        val schemaJson = promptJsonWriter.writeValueAsString(schema)
+        val values = mapOf("schema" to schemaJson, "chunk" to chunkText)
         val basePromptType =
-            when (datasetName.lowercase()) {
-                "anony_chs",
-                "novel",
-                "novel_chs",
-                -> "novel"
-
-                "anony_eng",
-                "novel_eng",
-                -> "novel_eng"
-
+            when (datasetName) {
+                "novel" -> "novel"
+                "novel_eng" -> "novel_eng"
                 else -> "general"
             }
-        val requestedPromptType = if (mode == "agent") "${basePromptType}_agent" else basePromptType
-        val candidates = linkedSetOf<String>()
-        candidates.add(requestedPromptType)
-        if (requestedPromptType.endsWith("_agent")) {
-            candidates.add(requestedPromptType.removeSuffix("_agent"))
-            candidates.add("general_agent")
+        val promptType = if (mode == "agent") "${basePromptType}_agent" else basePromptType
+        val configuredPrompts = config.prompts["construction"].orEmpty()
+        val candidates =
+            if (mode ==
+                "agent"
+            ) {
+                listOf(promptType, basePromptType, "general_agent", "general")
+            } else {
+                listOf(promptType, "general")
+            }
+        val template =
+            candidates.firstNotNullOfOrNull(configuredPrompts::get)
+                ?: return inlineFallbackPrompt(schemaJson = schemaJson, chunkText = chunkText)
+
+        return CONSTRUCTION_PLACEHOLDERS.replace(template) { match ->
+            when (match.value) {
+                "{{" -> "{"
+                "}}" -> "}"
+                else -> values[match.groupValues[1]] ?: match.value
+            }
         }
-        candidates.add("general")
-        return candidates.toList()
     }
 
     private fun inlineFallbackPrompt(
@@ -593,25 +631,28 @@ class KTBuilder(
         extraction: ExtractionPayload,
         relationships: MutableList<GraphRelationship>,
         entityByName: MutableMap<String, GraphNode>,
-        seenEntityTriples: MutableSet<EntityTripleKey>,
+        seenEntityTriples: EntityEdges,
     ): Int {
         var addedCount = 0
+        val stagedEntities = linkedMapOf<String, GraphNode>()
+
+        fun entity(name: String): GraphNode {
+            entityByName[name]?.let { return it }
+            val properties = linkedMapOf<String, Any?>("name" to name, "chunk id" to chunk.id)
+            extraction.entityTypes[name]?.let { properties["schema_type"] = it }
+            val node = GraphNode(label = "entity", properties = properties)
+            if (mode == "agent") {
+                entityByName[name] = node
+            } else {
+                // Python's noagent extraction makes new nodes visible after the chunk is attached.
+                stagedEntities.putIfAbsent(name, node)
+            }
+            return node
+        }
 
         extraction.attributes.forEach { (entityName, attributes) ->
-            if (entityName.isBlank()) {
-                return@forEach
-            }
-            val entityNode =
-                findOrCreateEntityNode(
-                    entityName = entityName,
-                    chunkId = chunk.id,
-                    entityType = extraction.entityTypes[entityName],
-                    entityByName = entityByName,
-                )
             attributes.forEach { attribute ->
-                if (attribute.isBlank()) {
-                    return@forEach
-                }
+                val entityNode = entity(entityName)
                 val attributeNode =
                     GraphNode(
                         label = "attribute",
@@ -633,30 +674,13 @@ class KTBuilder(
         }
 
         extraction.triples.forEach { triple ->
-            val sourceNode =
-                findOrCreateEntityNode(
-                    entityName = triple.subject,
-                    chunkId = chunk.id,
-                    entityType = extraction.entityTypes[triple.subject],
-                    entityByName = entityByName,
-                )
-            val targetNode =
-                findOrCreateEntityNode(
-                    entityName = triple.target,
-                    chunkId = chunk.id,
-                    entityType = extraction.entityTypes[triple.target],
-                    entityByName = entityByName,
-                )
-
-            val dedupKey =
-                EntityTripleKey(
-                    source = readPropertyAsString(sourceNode, "name"),
-                    relation = triple.relation,
-                    target = readPropertyAsString(targetNode, "name"),
-                )
-            if (!seenEntityTriples.add(dedupKey)) {
-                return@forEach
-            }
+            val sourceNode = entity(triple.subject)
+            val targetNode = entity(triple.target)
+            val relations =
+                seenEntityTriples
+                    .getOrPut(sourceNode) { IdentityHashMap() }
+                    .getOrPut(targetNode) { mutableSetOf() }
+            if (!relations.add(triple.relation)) return@forEach
 
             relationships.add(
                 GraphRelationship(
@@ -668,38 +692,9 @@ class KTBuilder(
             addedCount += 1
         }
 
+        entityByName.putAll(stagedEntities)
         return addedCount
     }
-
-    private fun findOrCreateEntityNode(
-        entityName: String,
-        chunkId: String,
-        entityType: String?,
-        entityByName: MutableMap<String, GraphNode>,
-    ): GraphNode {
-        val normalizedName = entityName.trim()
-        entityByName[normalizedName]?.let { return it }
-
-        val properties = linkedMapOf<String, Any?>()
-        properties["name"] = normalizedName
-        properties["chunk id"] = chunkId
-        if (!entityType.isNullOrBlank()) {
-            properties["schema_type"] = entityType.trim()
-        }
-
-        val entityNode =
-            GraphNode(
-                label = "entity",
-                properties = properties,
-            )
-        entityByName[normalizedName] = entityNode
-        return entityNode
-    }
-
-    private fun readPropertyAsString(
-        node: GraphNode,
-        key: String,
-    ): String = node.properties[key]?.toString().orEmpty()
 
     private fun normalizeAttributes(value: Any?): Map<String, List<String>> {
         if (value !is Map<*, *>) {
@@ -835,38 +830,29 @@ class KTBuilder(
             return
         }
 
-        var updated = false
-        updated =
-            mergeSchemaField(
-                current = schema,
-                canonicalKey = "Nodes",
-                aliases = listOf("Nodes", "nodes"),
-                additions = newSchemaTypes["nodes"].orEmpty(),
-            ) || updated
-        updated =
-            mergeSchemaField(
-                current = schema,
-                canonicalKey = "Relations",
-                aliases = listOf("Relations", "relations"),
-                additions = newSchemaTypes["relations"].orEmpty(),
-            ) || updated
-        updated =
-            mergeSchemaField(
-                current = schema,
-                canonicalKey = "Attributes",
-                aliases = listOf("Attributes", "attributes"),
-                additions = newSchemaTypes["attributes"].orEmpty(),
-            ) || updated
-
-        if (!updated) {
-            return
-        }
-
-        runCatching {
-            schemaFile.parent?.createDirectories()
-            mapper.writerWithDefaultPrettyPrinter().writeValue(schemaFile.toFile(), schema)
-        }.onFailure { error ->
-            logger.warn(error) { "Failed to persist evolved schema to '$schemaFile'" }
+        synchronized(schemaLock) {
+            val current = loadSchema(schemaFile) ?: return
+            val updates =
+                listOf("Nodes", "Relations", "Attributes").map { key ->
+                    mergeSchemaField(
+                        current = current,
+                        canonicalKey = key,
+                        aliases = listOf(key, key.lowercase()),
+                        additions = newSchemaTypes[key.lowercase()].orEmpty(),
+                    )
+                }
+            if (updates.any { it }) {
+                runCatching {
+                    writeAtomically(schemaFile) { temporary ->
+                        mapper.writerWithDefaultPrettyPrinter().writeValue(temporary.toFile(), current)
+                    }
+                    schema = current
+                }.onFailure { error ->
+                    logger.warn(error) { "Failed to persist evolved schema to '$schemaFile'" }
+                }
+            } else {
+                schema = current
+            }
         }
     }
 
@@ -906,47 +892,20 @@ class KTBuilder(
         return updated
     }
 
-    private fun emptyExtractionPayload(): ExtractionPayload =
-        ExtractionPayload(
-            attributes = emptyMap(),
-            triples = emptyList(),
-            entityTypes = emptyMap(),
-            newSchemaTypes = emptyMap(),
-        )
-
-    private fun writeChunksFile(chunks: List<ChunkRecord>) {
-        val chunkFile = resolveOutputPath(config.output.chunksDir).resolve("$datasetName.txt")
-        chunkFile.parent?.createDirectories()
-
-        val content =
-            buildString {
-                chunks.forEach { chunk ->
-                    append("id: ")
-                    append(chunk.id)
-                    append('\t')
-                    append("Chunk: ")
-                    append(
-                        chunk.text
-                            .replace("\n", "\\n")
-                            .replace("\t", "\\t"),
-                    )
-                    append('\n')
-                }
+    private fun writeChunksFile(
+        chunks: List<ChunkRecord>,
+        file: Path,
+    ) {
+        Files.newBufferedWriter(file).use { writer ->
+            chunks.forEach { chunk ->
+                val escaped =
+                    chunk.text
+                        .replace("\r", "\\r")
+                        .replace("\n", "\\n")
+                        .replace("\t", "\\t")
+                writer.write("id: ${chunk.id}\tChunk: $escaped\n")
             }
-
-        Files.writeString(
-            chunkFile,
-            content,
-            StandardOpenOption.CREATE,
-            StandardOpenOption.TRUNCATE_EXISTING,
-            StandardOpenOption.WRITE,
-        )
-    }
-
-    private fun writeGraphFile(relationships: List<GraphRelationship>) {
-        val graphFile = resolveOutputPath(config.output.graphsDir).resolve("${datasetName}_new.json")
-        graphFile.parent?.createDirectories()
-        mapper.writerWithDefaultPrettyPrinter().writeValue(graphFile.toFile(), relationships)
+        }
     }
 
     private fun resolveOutputPath(configPath: String): Path {
@@ -960,6 +919,8 @@ class KTBuilder(
     }
 
     companion object {
+        private val SCHEMA_LOCKS = Array(64) { Any() }
+        private val CONSTRUCTION_PLACEHOLDERS = Regex("""\{\{|}}|\{([A-Za-z_][A-Za-z0-9_]*)}""")
         private val TOKENIZER_REGISTRY = Encodings.newLazyEncodingRegistry()
     }
 }

@@ -10,6 +10,20 @@ import kotlin.test.assertTrue
 
 class ConfigManagerTest {
     @Test
+    fun `latest retrieval filter spelling wins and legacy strategy is preserved`() {
+        val path = Files.createTempFile("graphrag-legacy-config", ".json")
+        Files.writeString(path, """{"retrieval":{"top_kfilter":8,"strategy":{"enabled":["lexical_chunk"]}}}""")
+        val config = ConfigManager(path.toString())
+
+        assertEquals("hybrid", config.retrieval.strategy.algorithm)
+        assertEquals(8, config.retrieval.topKFilter)
+        listOf("top_k_filter" to 5, "top_kfilter" to 12, "top_k_filter" to 20).forEach { (key, value) ->
+            config.overrideConfig(mapOf("retrieval" to mapOf(key to value)))
+            assertEquals(value, config.retrieval.topKFilter)
+        }
+    }
+
+    @Test
     fun `loads base config and key dataset contracts`() {
         val config = ConfigManager("config/base_config.json")
 
@@ -34,6 +48,7 @@ class ConfigManagerTest {
                         "top_k" to 9,
                         "strategy" to
                             mapOf(
+                                "algorithm" to "hybrid",
                                 "enable_parallel" to false,
                                 "enabled" to listOf("lexical_triple", "lexical_chunk"),
                                 "weights" to mapOf("lexical_triple" to 1.5),
@@ -65,6 +80,22 @@ class ConfigManagerTest {
         assertEquals(1.5, config.retrieval.strategy.weights["lexical_triple"])
         assertEquals(900, config.retrieval.strategy.timeoutMs)
         assertEquals(2, config.retrieval.strategy.maxConcurrency)
+    }
+
+    @Test
+    fun `rejects enabled strategy override when python algorithm is inherited`() {
+        val config = ConfigManager("config/base_config.json")
+        val original = config.toMap()
+        val error =
+            assertFailsWith<IllegalArgumentException> {
+                config.overrideConfig(
+                    mapOf("retrieval" to mapOf("strategy" to mapOf("enabled" to listOf("lexical_chunk")))),
+                )
+            }
+
+        assertTrue(error.message.orEmpty().contains("retrieval.strategy.algorithm=hybrid"))
+        assertEquals(original, config.toMap())
+        assertEquals("python", config.retrieval.strategy.algorithm)
     }
 
     @Test
@@ -162,6 +193,7 @@ class ConfigManagerTest {
                         mapOf(
                             "strategy" to
                                 mapOf(
+                                    "algorithm" to "hybrid",
                                     "enabled" to emptyList<String>(),
                                 ),
                         ),
@@ -175,6 +207,7 @@ class ConfigManagerTest {
                         mapOf(
                             "strategy" to
                                 mapOf(
+                                    "algorithm" to "hybrid",
                                     "enabled" to listOf("lexical-triple"),
                                 ),
                         ),

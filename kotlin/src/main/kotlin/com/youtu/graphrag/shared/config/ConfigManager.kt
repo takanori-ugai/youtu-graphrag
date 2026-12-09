@@ -5,6 +5,7 @@ import com.fasterxml.jackson.databind.DeserializationFeature
 import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.databind.PropertyNamingStrategies
 import com.fasterxml.jackson.module.kotlin.registerKotlinModule
+import com.youtu.graphrag.shared.io.writeAtomically
 import io.github.oshai.kotlinlogging.KotlinLogging
 import java.nio.file.Files
 import java.nio.file.Path
@@ -72,6 +73,7 @@ class ConfigManager(
                 jsonMapper.readValue(stream, object : TypeReference<MutableMap<String, Any?>>() {})
             }
 
+        normalizeRetrieval(rawConfig, migrate = true)
         parseConfig()
         validateConfig()
 
@@ -116,8 +118,17 @@ class ConfigManager(
     }
 
     fun overrideConfig(overrides: Map<String, Any?>) {
-        deepMerge(rawConfig, overrides)
-        parseConfig()
+        val normalized = overrides.toMutableMap()
+        normalizeRetrieval(normalized, migrate = false)
+        val merged = rawConfig.toMutableMap()
+        deepMerge(merged, normalized)
+        val strategyOverride = (normalized["retrieval"] as? Map<*, *>)?.get("strategy") as? Map<*, *>
+        val candidate = jsonMapper.convertValue(merged, AppConfig::class.java)
+        require(strategyOverride?.containsKey("enabled") != true || candidate.retrieval.strategy.algorithm != "python") {
+            "Overriding retrieval.strategy.enabled requires retrieval.strategy.algorithm=hybrid"
+        }
+        rawConfig = merged
+        parsedConfig = candidate
         validateConfig()
     }
 
@@ -126,10 +137,16 @@ class ConfigManager(
         require(path.toString().endsWith(".json")) {
             "Only JSON configuration files are supported: $path"
         }
-        Files.createDirectories(path.parent ?: Path.of("."))
-
-        Files.newOutputStream(path).use { stream ->
-            jsonMapper.writerWithDefaultPrettyPrinter().writeValue(stream, rawConfig)
+        writeAtomically(
+            if (java.nio.file.Files
+                    .isSymbolicLink(path)
+            ) {
+                path.toRealPath()
+            } else {
+                path
+            },
+        ) { staged ->
+            jsonMapper.writerWithDefaultPrettyPrinter().writeValue(staged.toFile(), rawConfig)
         }
     }
 
@@ -186,6 +203,9 @@ class ConfigManager(
             retrieval.strategy.enabled.map { strategy ->
                 strategy.lowercase(Locale.ROOT)
             }
+        require(retrieval.strategy.algorithm in setOf("python", "hybrid")) {
+            "retrieval.strategy.algorithm must be python or hybrid"
+        }
         require(enabledStrategies.isNotEmpty()) {
             "retrieval.strategy.enabled must not be empty"
         }
@@ -215,6 +235,20 @@ class ConfigManager(
         require(treeComm.summaryMaxWords > 0) {
             "summary_max_words must be positive"
         }
+    }
+
+    private fun normalizeRetrieval(
+        config: MutableMap<String, Any?>,
+        migrate: Boolean,
+    ) {
+        val retrieval = (config["retrieval"] as? Map<*, *>)?.let(::toStringAnyMap) ?: return
+        val normalized = linkedMapOf<String, Any?>()
+        retrieval.forEach { (key, value) -> normalized[if (key == "top_kfilter") "top_k_filter" else key] = value }
+        val strategy = (normalized["strategy"] as? Map<*, *>)?.let(::toStringAnyMap).orEmpty()
+        if (migrate && "algorithm" !in strategy && ("enabled" in strategy || "weights" in strategy)) {
+            normalized["strategy"] = strategy + ("algorithm" to "hybrid")
+        }
+        config["retrieval"] = normalized
     }
 
     private fun deepMerge(

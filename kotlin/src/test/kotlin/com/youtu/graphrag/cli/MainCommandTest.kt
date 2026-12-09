@@ -59,8 +59,9 @@ class MainCommandTest {
         val corpusPath = dataDir.resolve("demo_corpus.json")
         val qaPath = dataDir.resolve("demo.json")
         val schemaPath = schemasDir.resolve("demo.json")
-        val graphOutputPath = outputGraphs.resolve("demo_new.json")
-        val chunkOutputPath = outputChunks.resolve("demo.txt")
+        val graphOutputPath = tempDir.resolve("persisted/custom-demo.graphml")
+        val chunkOutputPath = graphOutputPath.resolveSibling("${graphOutputPath.fileName}.chunks.txt")
+        val serverChunks = outputChunks.resolve("demo.txt").also { it.writeText("existing server chunks") }
         val qaResultPath = outputLogs.resolve("demo_qa_results.json")
         val qaSummaryPath = outputLogs.resolve("demo_qa_summary.json")
 
@@ -80,6 +81,10 @@ class MainCommandTest {
               {
                 "question": "Who leads Project Alpha?",
                 "answer": "Alice"
+              },
+              {
+                "question": "Where is Project Alpha based?",
+                "answer": "東京"
               }
             ]
             """.trimIndent(),
@@ -113,8 +118,10 @@ class MainCommandTest {
             object : LlmClient {
                 override fun complete(prompt: String): String =
                     when {
+                        prompt.contains("Gold Answer: 東京") -> "1 because it is correct"
                         prompt.contains("expert evaluator", ignoreCase = true) -> "1"
                         prompt.contains("decompose") -> "{\"sub_questions\": [{\"sub-question\": \"Who leads Project Alpha?\"}]}"
+                        prompt.contains("extract", ignoreCase = true) -> "{}"
                         else -> "Alice is the leader."
                     }
             }
@@ -125,8 +132,10 @@ class MainCommandTest {
 
         command.run()
 
-        assertTrue(graphOutputPath.exists(), "Graph output should be generated")
+        assertTrue(graphOutputPath.exists(), "Graph output should be generated at graph_output")
+        assertTrue(!outputGraphs.resolve("demo_new.json").exists())
         assertTrue(chunkOutputPath.exists(), "Chunk output should be generated")
+        assertEquals("existing server chunks", serverChunks.readText())
         assertTrue(qaResultPath.exists(), "QA result output should be generated")
         assertTrue(qaSummaryPath.exists(), "QA summary output should be generated")
 
@@ -141,8 +150,51 @@ class MainCommandTest {
         assertTrue(firstResult.has("reasoning_steps"), "Should have reasoning steps")
 
         val summaryNode: JsonNode = mapper.readTree(qaSummaryPath.toFile())
-        assertEquals(1, summaryNode["total_questions"].asInt())
-        assertEquals(1.0, summaryNode["accuracy"].asDouble())
+        assertEquals("0", resultNode[1]["eval_result"].asText())
+        assertEquals("llm", resultNode[1]["eval_method"].asText())
+        assertEquals(2, summaryNode["total_questions"].asInt())
+        assertEquals(0.5, summaryNode["accuracy"].asDouble())
+    }
+
+    @Test
+    fun `retrieval only uses the configured graph and schema paths`() {
+        val root = Files.createTempDirectory("main-command-custom-artifacts")
+        val configPath = createCliConfig(root)
+        val graph = root.resolve("custom-graph.json")
+        val schema = root.resolve("custom-schema.json")
+        graph.writeText(
+            """[{"start_node":{"label":"entity","properties":{"name":"Alice"}},"relation":"leads","end_node":{"label":"entity","properties":{"name":"Alpha"}}}]""",
+        )
+        schema.writeText("""{"Nodes":["custom_schema_marker"]}""")
+        val prompts = mutableListOf<String>()
+        val command =
+            MainCommand(
+                llmClient =
+                    object : LlmClient {
+                        override fun complete(prompt: String): String {
+                            prompts.add(prompt)
+                            return if (prompt.contains("custom_schema_marker")) {
+                                """{"sub_questions":[{"sub-question":"Who leads Alpha?"}]}"""
+                            } else {
+                                "Alice"
+                            }
+                        }
+                    },
+            )
+        command.configPath = configPath.toString()
+        command.overrideJson =
+            """
+            {
+              "triggers":{"constructor_trigger":false},
+              "datasets":{"demo":{"graph_output":"$graph","schema_path":"$schema"}}
+            }
+            """.trimIndent()
+
+        command.run()
+
+        assertTrue(prompts.any { it.contains("custom_schema_marker") })
+        val results = ObjectMapper().readTree(root.resolve("output/logs/demo_qa_results.json").toFile())
+        assertTrue(results[0]["retrieved_triples"].any { it.asText().contains("Alice") })
     }
 
     @Test

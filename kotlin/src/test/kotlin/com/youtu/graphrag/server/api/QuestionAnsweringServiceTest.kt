@@ -4,6 +4,7 @@ import com.fasterxml.jackson.databind.ObjectMapper
 import com.fasterxml.jackson.module.kotlin.registerKotlinModule
 import com.youtu.graphrag.shared.config.ConfigManager
 import com.youtu.graphrag.shared.llm.LlmClient
+import com.youtu.graphrag.shared.retriever.IrcotPromptSource
 import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.jsonObject
 import java.nio.file.Files
@@ -17,7 +18,223 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
 class QuestionAnsweringServiceTest {
+    private val emptyExtractionClient =
+        object : com.youtu.graphrag.shared.llm.LlmClient {
+            override fun complete(prompt: String): String = "{}"
+        }
+
     private val mapper = ObjectMapper().registerKotlinModule()
+
+    @Test
+    fun `backend uses numbered evidence and the same chunk limit in prompts and response`() {
+        val root = createRootDir()
+        val config = createTestConfig(root)
+        config.overrideConfig(
+            mapOf(
+                "embeddings" to mapOf("provider" to "hash"),
+                "prompts" to
+                    mapOf(
+                        "decomposition" to mapOf("general" to "DECOMPOSE::{question}"),
+                        "retrieval" to mapOf("general" to "ANSWER::{question}\n{context}"),
+                    ),
+            ),
+        )
+        val graph = root.resolve("output/graphs/demo_new.json")
+        graph.parent.createDirectories()
+        Files.writeString(graph, "[]")
+        val chunks = root.resolve("output/chunks/demo.txt")
+        chunks.parent.createDirectories()
+        Files.writeString(
+            chunks,
+            (1..12).joinToString("\n") { index ->
+                val content = if (index == 1) "  Evidence 1" else "Evidence $index"
+                "id: id-$index\tChunk: $content"
+            },
+        )
+
+        val prompts = mutableListOf<String>()
+        val service =
+            QuestionAnsweringService(
+                config = config,
+                rootDir = root,
+                llmClient =
+                    object : LlmClient {
+                        override fun complete(prompt: String): String =
+                            when {
+                                prompt.startsWith("DECOMPOSE::") -> {
+                                    """{"sub_questions":[{"sub-question":"Question"}]}"""
+                                }
+
+                                else -> {
+                                    prompts.add(prompt)
+                                    if (prompt.contains("Previous Thoughts:")) "So the answer is: Done" else "Initial answer"
+                                }
+                            }
+                    },
+            )
+        val response = runBlocking { service.answerQuestion("demo", "Question") }
+
+        val expectedChunks = listOf("[Chunk 1]   Evidence 1") + (2..10).map { "[Chunk $it] Evidence $it" }
+        val context = "=== Triples ===\n\n=== Chunks ===\n" + expectedChunks.joinToString("\n---\n")
+        assertEquals("ANSWER::Question\n$context", prompts[0])
+        assertTrue(prompts[1].contains("Current Question: Question\nCurrent Iteration Query: Question\nKnowledge Context:\n$context"))
+        assertTrue(prompts[1].contains("Previous Thoughts: Initial: Initial answer"))
+        assertEquals(expectedChunks, response.retrievedChunks)
+        assertEquals("Done", response.answer)
+    }
+
+    @Test
+    fun `CLI uses empty evidence messages and final section headings`() {
+        val root = createRootDir()
+        val config = createTestConfig(root)
+        config.overrideConfig(
+            mapOf(
+                "triggers" to mapOf("mode" to "agent"),
+                "prompts" to
+                    mapOf(
+                        "decomposition" to mapOf("general" to "DECOMPOSE::{question}"),
+                        "retrieval" to mapOf("general" to "ANSWER::{question}\n{context}"),
+                    ),
+            ),
+        )
+        val graph = root.resolve("output/graphs/demo_new.json")
+        graph.parent.createDirectories()
+        Files.writeString(graph, "[]")
+
+        val prompts = mutableListOf<String>()
+        val service =
+            QuestionAnsweringService(
+                config = config,
+                rootDir = root,
+                ircotPromptSource = IrcotPromptSource.MAIN,
+                llmClient =
+                    object : LlmClient {
+                        override fun complete(prompt: String): String =
+                            when {
+                                prompt.startsWith("DECOMPOSE::") -> {
+                                    """{"sub_questions":[{"sub-question":"Question"}]}"""
+                                }
+
+                                else -> {
+                                    prompts.add(prompt)
+                                    if (prompt.contains("Previous Thoughts:")) "So the answer is: Done" else "Answer"
+                                }
+                            }
+                    },
+            )
+        val response = runBlocking { service.answerQuestion("demo", "Question") }
+
+        assertEquals(
+            "ANSWER::Question\n=== Triples ===\nNo relevant information found\n=== Chunks ===\nNo relevant chunks found",
+            prompts[0],
+        )
+        assertTrue(prompts[1].contains("=== Triples ===\nNo relevant information found\n=== Chunks ===\n"))
+        assertEquals("ANSWER::Question\n=== Final Triples ===\nNo relevant information found\n=== Final Chunks ===\n", prompts[2])
+        assertTrue(response.retrievedChunks.isEmpty())
+        assertTrue(response.retrievedTriples.isEmpty())
+    }
+
+    @Test
+    fun `CLI final answer prompt uses the original question and merged follow-up evidence`() {
+        val root = createRootDir()
+        val config = createTestConfig(root)
+        config.overrideConfig(
+            mapOf(
+                "triggers" to mapOf("mode" to "agent"),
+                "embeddings" to mapOf("provider" to "hash"),
+                "retrieval" to mapOf("top_k_filter" to 1, "agent" to mapOf("max_steps" to 2)),
+                "prompts" to
+                    mapOf(
+                        "decomposition" to mapOf("general" to "DECOMPOSE::{question}"),
+                        "retrieval" to mapOf("general" to "QUESTION {question}\n{context}\nEND {{literal}}"),
+                    ),
+            ),
+        )
+        assertEquals(1, config.retrieval.topKFilter)
+        val graph = root.resolve("output/graphs/demo_new.json")
+        graph.parent.createDirectories()
+        Files.writeString(graph, "[]")
+        val chunks = root.resolve("output/chunks/demo.txt")
+        chunks.parent.createDirectories()
+        Files.writeString(chunks, "id: a\tChunk: alpha evidence {question}\nid: b\tChunk: beta evidence {context}\n")
+
+        val prompts = mutableListOf<String>()
+        var steps = 0
+        val service =
+            QuestionAnsweringService(
+                config = config,
+                rootDir = root,
+                ircotPromptSource = IrcotPromptSource.MAIN,
+                llmClient =
+                    object : LlmClient {
+                        override fun complete(prompt: String): String =
+                            when {
+                                prompt.startsWith("DECOMPOSE::") -> {
+                                    """{"sub_questions":[{"sub-question":"alpha"}]}"""
+                                }
+
+                                prompt.contains("Previous Thoughts:") -> {
+                                    if (++steps == 1) "The new query is: beta" else "So the answer is: interim"
+                                }
+
+                                else -> {
+                                    prompts.add(prompt)
+                                    if (prompt.contains("=== Final Triples ===")) "Final answer" else "Initial answer"
+                                }
+                            }
+                    },
+            )
+
+        val response = runBlocking { service.answerQuestion("demo", "Original {question}") }
+
+        assertEquals(2, steps)
+        assertEquals(
+            listOf(
+                "QUESTION Original {question}\n=== Triples ===\n\n=== Chunks ===\nalpha evidence {question}\nEND {literal}",
+                "QUESTION Original {question}\n=== Final Triples ===\n\n=== Final Chunks ===\n" +
+                    "alpha evidence {question}\nbeta evidence {context}\nEND {literal}",
+            ),
+            prompts,
+        )
+        assertEquals("Final answer", response.answer)
+    }
+
+    @Test
+    fun `missing hits preserve known evidence and later content replaces placeholders`() {
+        val evidence = linkedMapOf<String, String>()
+        val firstIds = listOf("first", "empty", "missing")
+        mergeChunkEvidence(evidence, firstIds, readChunkEvidence(firstIds, listOf("Original", "")))
+        assertEquals(
+            linkedMapOf("first" to "Original", "empty" to "", "missing" to "[Missing content for chunk missing]"),
+            evidence,
+        )
+
+        val nextIds = listOf("missing", "first")
+        mergeChunkEvidence(evidence, nextIds, readChunkEvidence(nextIds, mapOf("missing" to "{later}", "unrequested" to "ignore")))
+        assertEquals(listOf("first", "empty", "missing"), evidence.keys.toList())
+        assertEquals(listOf("Original", "", "{later}"), evidence.values.toList())
+    }
+
+    @Test
+    fun `CLI keeps up to twenty triples before applying the keyword budget`() {
+        val triples = (1..20).map { "Evidence $it" }
+        assertEquals(triples, rerankCliEvidence(triples, "Paris", 3, rerankAbove = 20) { it })
+
+        val longer = triples + "Paris"
+        assertEquals(
+            listOf("Paris", "Evidence 1", "Evidence 2"),
+            rerankCliEvidence(longer, "Paris", 3, rerankAbove = 20) { it },
+        )
+    }
+
+    @Test
+    fun `CLI chunk scoring uses distinct whitespace separated keywords and keeps IDs attached`() {
+        val chunks = linkedMapOf("bare" to "Paris place", "punctuation" to "Paris? place", "tie" to "place")
+        val selected = rerankCliEvidence(chunks.entries.toList(), "PARIS? paris?\u00A0place", 2) { it.value }
+
+        assertEquals(listOf("punctuation", "bare"), selected.map { it.key })
+        assertEquals(listOf("Paris? place", "Paris place"), selected.map { it.value })
+    }
 
     @Test
     fun `answer question returns triples chunks and qa response fields`() {
@@ -36,7 +253,7 @@ class QuestionAnsweringServiceTest {
                 ),
         )
 
-        val constructionService = GraphConstructionService(config = config, rootDir = root)
+        val constructionService = GraphConstructionService(config = config, rootDir = root, llmClient = emptyExtractionClient)
         constructionService.constructGraph("qa_ds")
 
         val qaService =
@@ -87,7 +304,7 @@ class QuestionAnsweringServiceTest {
             ),
         )
 
-        val constructionService = GraphConstructionService(config = config, rootDir = root)
+        val constructionService = GraphConstructionService(config = config, rootDir = root, llmClient = emptyExtractionClient)
         constructionService.constructGraph("demo")
 
         assertTrue(root.resolve("output/graphs/demo_new.json").exists())
@@ -104,7 +321,7 @@ class QuestionAnsweringServiceTest {
             }
 
         assertTrue(response.answer.isNotBlank())
-        assertTrue(response.retrievedTriples.isEmpty())
+        assertEquals("demo", response.evidenceDataset)
     }
 
     @Test
@@ -124,7 +341,7 @@ class QuestionAnsweringServiceTest {
                 ),
         )
 
-        val constructionService = GraphConstructionService(config = config, rootDir = root)
+        val constructionService = GraphConstructionService(config = config, rootDir = root, llmClient = emptyExtractionClient)
         constructionService.constructGraph("multi_ds")
 
         val qaService =
@@ -175,7 +392,7 @@ class QuestionAnsweringServiceTest {
                 ),
         )
 
-        val constructionService = GraphConstructionService(config = config, rootDir = root)
+        val constructionService = GraphConstructionService(config = config, rootDir = root, llmClient = emptyExtractionClient)
         constructionService.constructGraph("llm_ds")
 
         val qaService =
@@ -216,7 +433,7 @@ class QuestionAnsweringServiceTest {
                 ),
         )
 
-        val constructionService = GraphConstructionService(config = config, rootDir = root)
+        val constructionService = GraphConstructionService(config = config, rootDir = root, llmClient = emptyExtractionClient)
         constructionService.constructGraph("ircot_fallback_ds")
 
         var retrievalPromptCalls = 0
@@ -246,7 +463,7 @@ class QuestionAnsweringServiceTest {
                                     if (retrievalPromptCalls == 1) {
                                         "Seed answer from initial context."
                                     } else {
-                                        ""
+                                        "A second answer would overwrite Tokyo"
                                     }
                                 }
                             }
@@ -282,7 +499,7 @@ class QuestionAnsweringServiceTest {
                 ),
         )
 
-        val constructionService = GraphConstructionService(config = config, rootDir = root)
+        val constructionService = GraphConstructionService(config = config, rootDir = root, llmClient = emptyExtractionClient)
         constructionService.constructGraph("ircot_marker_ds")
 
         var retrievalPromptCalls = 0
@@ -334,6 +551,7 @@ class QuestionAnsweringServiceTest {
             }
 
         assertEquals("Tokyo", response.answer)
+        assertEquals(1, retrievalPromptCalls)
         assertEquals(1, response.reasoningSteps.count { it.type == "ircot_step" })
     }
 
@@ -354,11 +572,12 @@ class QuestionAnsweringServiceTest {
                 ),
         )
 
-        val constructionService = GraphConstructionService(config = config, rootDir = root)
+        val constructionService = GraphConstructionService(config = config, rootDir = root, llmClient = emptyExtractionClient)
         constructionService.constructGraph("ircot_iterative_ds")
 
         var retrievalPromptCalls = 0
         var ircotCalls = 0
+        val ircotPrompts = mutableListOf<String>()
         val qaService =
             QuestionAnsweringService(
                 config = config,
@@ -378,6 +597,7 @@ class QuestionAnsweringServiceTest {
 
                                 prompt.contains("Previous Thoughts") -> {
                                     ircotCalls += 1
+                                    ircotPrompts.add(prompt)
                                     if (ircotCalls == 1) {
                                         """
                                         Need one more hop.
@@ -412,6 +632,10 @@ class QuestionAnsweringServiceTest {
         assertEquals("Tokyo", response.answer)
         assertTrue(ircotCalls >= 2)
         assertEquals(2, response.reasoningSteps.count { it.type == "ircot_step" })
+        assertTrue(ircotPrompts[0].contains("Current Iteration Query: Who leads Project Alpha?"))
+        assertTrue(ircotPrompts[1].contains("Current Iteration Query: Where is Project Alpha based?"))
+        assertTrue(ircotPrompts[1].contains("The new query is:\nWhere is Project Alpha based?"))
+        assertTrue(ircotPrompts[1].contains("[Chunk 1]"))
     }
 
     @Test
@@ -431,7 +655,7 @@ class QuestionAnsweringServiceTest {
                 ),
         )
 
-        val constructionService = GraphConstructionService(config = config, rootDir = root)
+        val constructionService = GraphConstructionService(config = config, rootDir = root, llmClient = emptyExtractionClient)
         constructionService.constructGraph("ircot_repeat_query_ds")
 
         var retrievalPromptCalls = 0

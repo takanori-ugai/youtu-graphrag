@@ -47,6 +47,10 @@ class TreeCommConfig:
     struct_weight: float = 0.3
     enable_fast_mode: bool = True
     max_total_communities: int = 100
+    merge_threshold: float = 0.5
+    max_iterations: int = 1
+    enable_summary: bool = True
+    summary_max_words: int = 99
 
 @dataclass
 class FAISSConfig:

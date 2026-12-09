@@ -15,6 +15,11 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 
 class GraphConstructionServiceTest {
+    private val emptyExtractionClient =
+        object : com.youtu.graphrag.shared.llm.LlmClient {
+            override fun complete(prompt: String): String = "{}"
+        }
+
     private val mapper = ObjectMapper().registerKotlinModule()
 
     @Test
@@ -33,7 +38,7 @@ class GraphConstructionServiceTest {
                 ),
         )
 
-        val service = GraphConstructionService(config = config, rootDir = root)
+        val service = GraphConstructionService(config = config, rootDir = root, llmClient = emptyExtractionClient)
         val result = service.constructGraph("sample_ds")
 
         assertTrue(result.success)
@@ -73,7 +78,7 @@ class GraphConstructionServiceTest {
             ),
         )
 
-        val service = GraphConstructionService(config = config, rootDir = root)
+        val service = GraphConstructionService(config = config, rootDir = root, llmClient = emptyExtractionClient)
         val result = service.constructGraph("missing_dataset")
 
         assertTrue(result.success)
@@ -102,7 +107,14 @@ class GraphConstructionServiceTest {
         Files.writeString(root.resolve("output/logs/stale_ds_old.log"), "old")
         Files.writeString(root.resolve("retriever/faiss_cache_new/stale_ds/cache.bin"), "old")
 
-        val service = GraphConstructionService(config = config, rootDir = root)
+        val otherDataset = root.resolve("output/graphs/stale_ds_other_new.json")
+        val otherChunks = root.resolve("output/chunks/stale_ds_other.txt")
+        val qaReport = root.resolve("output/logs/stale_ds_qa_results.json")
+        Files.writeString(otherDataset, "[]")
+        Files.writeString(otherChunks, "unrelated dataset evidence")
+        Files.writeString(qaReport, "[]")
+
+        val service = GraphConstructionService(config = config, rootDir = root, llmClient = emptyExtractionClient)
         service.constructGraph("stale_ds")
 
         assertTrue(!root.resolve("output/graphs/stale_ds_old.json").exists())
@@ -110,6 +122,9 @@ class GraphConstructionServiceTest {
         assertTrue(!root.resolve("output/logs/stale_ds_old.log").exists())
         assertTrue(!root.resolve("retriever/faiss_cache_new/stale_ds").exists())
 
+        assertEquals("[]", otherDataset.readText())
+        assertEquals("unrelated dataset evidence", otherChunks.readText())
+        assertEquals("[]", qaReport.readText())
         assertTrue(root.resolve("output/graphs/stale_ds_new.json").exists())
         assertTrue(root.resolve("output/chunks/stale_ds.txt").exists())
     }
@@ -118,7 +133,7 @@ class GraphConstructionServiceTest {
     fun `construct graph throws when no dataset corpus and no demo corpus`() {
         val root = createRootDir()
         val config = createTestConfig(root)
-        val service = GraphConstructionService(config = config, rootDir = root)
+        val service = GraphConstructionService(config = config, rootDir = root, llmClient = emptyExtractionClient)
 
         assertFailsWith<DatasetNotFoundException> {
             service.constructGraph("no_data")
@@ -129,7 +144,7 @@ class GraphConstructionServiceTest {
     fun `reconstruct graph requires existing non-demo dataset`() {
         val root = createRootDir()
         val config = createTestConfig(root)
-        val service = GraphConstructionService(config = config, rootDir = root)
+        val service = GraphConstructionService(config = config, rootDir = root, llmClient = emptyExtractionClient)
 
         root.resolve("data/demo").createDirectories()
         mapper.writerWithDefaultPrettyPrinter().writeValue(
@@ -152,13 +167,76 @@ class GraphConstructionServiceTest {
             documents = listOf(mapOf("title" to "Doc", "text" to "Existing dataset corpus text.")),
         )
 
-        val service = GraphConstructionService(config = config, rootDir = root)
+        val service = GraphConstructionService(config = config, rootDir = root, llmClient = emptyExtractionClient)
         val result = service.reconstructGraph("existing_ds")
 
         assertTrue(result.success)
         assertEquals("Dataset reconstructed successfully", result.message)
         assertTrue(root.resolve("output/graphs/existing_ds_new.json").exists())
         assertTrue(root.resolve("output/chunks/existing_ds.txt").exists())
+    }
+
+    @Test
+    fun `visualization reads both Python graph formats`() {
+        val root = createRootDir()
+        val service = GraphConstructionService(config = createTestConfig(root), rootDir = root, llmClient = emptyExtractionClient)
+        val directory = root.resolve("output/graphs").also { it.createDirectories() }
+        Files.writeString(
+            directory.resolve("relations_new.json"),
+            """
+            [
+              {
+                "start_node": {"label":"entity","properties":{"name":"Alice","schema_type":"person","chunk id":"1"}},
+                "end_node": {"label":"entity","properties":{"name":"Tokyo"}},
+                "relation":"located_in"
+              },
+              {"start_node":{"properties":{"name":"Alice"}}}
+            ]
+            """.trimIndent(),
+        )
+        Files.writeString(
+            directory.resolve("standard_new.json"),
+            """
+            {
+              "nodes":[{"id":"a","type":"person","attributes":["leader"]},{"id":"b"}],
+              "edges":[{"source":"a","target":"b","weight":2.5}]
+            }
+            """.trimIndent(),
+        )
+
+        val relationships = mapper.readTree(assertNotNull(service.loadGraphVisualization("relations")).toString())
+        assertEquals("person", relationships["nodes"][0]["category"].asText())
+        assertEquals("1", relationships["nodes"][0]["properties"]["chunk id"].asText())
+        assertEquals(25, relationships["nodes"][0]["symbolSize"].asInt())
+        assertEquals(1, relationships["links"].size())
+        assertTrue(relationships["categories"][0]["itemStyle"].has("color"))
+
+        val standard = mapper.readTree(assertNotNull(service.loadGraphVisualization("standard")).toString())
+        assertEquals("a", standard["nodes"][0]["name"].asText())
+        assertEquals(18, standard["nodes"][0]["symbolSize"].asInt())
+        assertEquals("leader", standard["nodes"][0]["attributes"][0].asText())
+        assertEquals("related_to", standard["links"][0]["name"].asText())
+        assertEquals(2.5, standard["links"][0]["value"].asDouble())
+    }
+
+    @Test
+    fun `failed reconstruction leaves the previous graph and chunks readable`() {
+        val root = createRootDir()
+        val graph = root.resolve("output/graphs/preserved_new.json")
+        val chunks = root.resolve("output/chunks/preserved.txt")
+        listOf(graph, chunks).forEach { it.parent.createDirectories() }
+        Files.writeString(graph, "[]")
+        Files.writeString(chunks, "id: old\tChunk: last good document\n")
+        val corpus = root.resolve("data/uploaded/preserved/corpus.json")
+        corpus.parent.createDirectories()
+        Files.writeString(corpus, "invalid corpus")
+        val service = GraphConstructionService(createTestConfig(root), rootDir = root, llmClient = emptyExtractionClient)
+
+        assertFailsWith<Exception> { service.reconstructGraph("preserved") }
+
+        assertEquals("[]", graph.readText())
+        assertEquals("id: old\tChunk: last good document\n", chunks.readText())
+        assertNotNull(service.loadGraphVisualization("preserved"))
     }
 
     private fun createTestConfig(root: Path): ConfigManager {

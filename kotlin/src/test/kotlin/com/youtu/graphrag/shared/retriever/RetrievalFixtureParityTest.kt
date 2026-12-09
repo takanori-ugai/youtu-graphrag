@@ -143,8 +143,10 @@ class RetrievalFixtureParityTest {
                         "chunks_dir" to root.resolve("output/chunks").toString(),
                         "logs_dir" to root.resolve("output/logs").toString(),
                     ),
+                "embeddings" to mapOf("provider" to "hash"),
                 "retrieval" to
                     mapOf(
+                        "strategy" to mapOf("algorithm" to "hybrid"),
                         "cache_dir" to root.resolve("retriever/faiss_cache_new").toString(),
                         "enable_caching" to false,
                     ),
