@@ -98,7 +98,7 @@ dependencies {
     implementation("com.fasterxml.jackson.module:jackson-module-kotlin:2.23.1")
     implementation("org.jgrapht:jgrapht-core:$jgraphtVersion")
     implementation("org.apache.lucene:lucene-core:10.6.0")
-    implementation("org.apache.lucene:lucene-analysis-common:10.6.0")
+    implementation("org.apache.lucene:lucene-analysis-common:10.6.1")
     // Keep Hadoop before parquet-floor on classpath: parquet-floor bundles a stub FSDataInputStream.
     implementation("org.apache.hadoop:hadoop-client-api:3.5.0")
     runtimeOnly("org.apache.hadoop:hadoop-client-runtime:3.5.0")
