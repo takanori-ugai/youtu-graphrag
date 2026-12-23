@@ -86,7 +86,7 @@ dependencies {
 
     // MongoDB
     implementation("org.mongodb:mongodb-driver-kotlin-coroutine:5.17.0")
-    implementation("org.mongodb:bson-kotlinx:5.14.0")
+    implementation("org.mongodb:bson-kotlinx:5.17.0")
     implementation("org.neo4j.driver:neo4j-java-driver:6.5.0")
     testImplementation("org.jetbrains.kotlin:kotlin-test-junit:2.5.0")
     testImplementation("io.mockk:mockk:1.14.13")
