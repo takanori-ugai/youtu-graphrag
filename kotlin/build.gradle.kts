@@ -105,7 +105,7 @@ dependencies {
     implementation("blue.strategic.parquet:parquet-floor:2.4")
     implementation("info.picocli:picocli:4.7.7")
     implementation("nl.cwts:networkanalysis:$networkAnalysisVersion")
-    implementation("org.jetbrains.kotlinx:multik-default:0.3.1")
+    implementation("org.jetbrains.kotlinx:multik-default:0.4.0")
     implementation("org.apache.opennlp:opennlp-tools:3.0.0")
 }
 
